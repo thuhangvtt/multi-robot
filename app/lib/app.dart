@@ -1,29 +1,33 @@
 import 'package:flutter/material.dart';
+import 'package:get/get.dart';
 
-import 'features/robot_control/presentation/robot_control_screen.dart';
-import 'widget/app_color.dart';
-import 'widget/app_typography.dart';
+import 'routes/app_pages.dart';
+import 'routes/app_routes.dart';
+import 'widgets/app_theme.dart';
 
 class RobotControlApp extends StatelessWidget {
-  const RobotControlApp({super.key});
+  const RobotControlApp({
+    super.key,
+    this.startPolling = true,
+    this.initialRoute = AppRoutes.splash,
+    this.splashDelay = const Duration(milliseconds: 1800),
+  });
+
+  final bool startPolling;
+  final String initialRoute;
+  final Duration splashDelay;
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Robot Control',
+    return GetMaterialApp(
+      title: 'Warehouse Multi-Robot',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: AppColor.primaryLight),
-        scaffoldBackgroundColor: AppColor.bgDefault,
-        textTheme: const TextTheme(
-          bodyLarge: AppTypography.body,
-          bodyMedium: AppTypography.body,
-          bodySmall: AppTypography.bodySmall,
-          titleMedium: AppTypography.title,
-        ),
-        useMaterial3: true,
+      theme: AppTheme.light,
+      initialRoute: initialRoute,
+      getPages: AppPages.pages(
+        startPolling: startPolling,
+        splashDelay: splashDelay,
       ),
-      home: const RobotControlScreen(),
     );
   }
 }

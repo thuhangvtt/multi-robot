@@ -1,0 +1,47 @@
+{
+  "files_analyzed": 40,
+  "latency_by_active_robots": {
+    "1": {
+      "samples": 28258,
+      "vision_avg_ms": 17.34,
+      "control_avg_ms": 17.71,
+      "rtt_avg_ms": 18.47,
+      "cte_avg_mm": null
+    },
+    "2": {
+      "samples": 40035,
+      "vision_avg_ms": 32.84,
+      "control_avg_ms": 33.96,
+      "rtt_avg_ms": 26.16,
+      "cte_avg_mm": null
+    },
+    "3": {
+      "samples": 5864,
+      "vision_avg_ms": 46.7,
+      "control_avg_ms": 49.49,
+      "rtt_avg_ms": 34.05,
+      "cte_avg_mm": null
+    }
+  },
+  "cte_overall": {
+    "samples": 0,
+    "avg_mm": null,
+    "p95_mm": null,
+    "max_mm": null
+  },
+  "network_overall": {
+    "total_sent": 164619,
+    "total_dropped": 10797,
+    "drop_rate_pct": 6.56
+  },
+  "sample_multi_robot_run": {
+    "file": "run-1795860767825213600.jsonl",
+    "ticks": 3378,
+    "duration_s": 161.34,
+    "robots": [
+      "R1",
+      "R2",
+      "R3"
+    ]
+  }
+}

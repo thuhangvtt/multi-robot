@@ -4,6 +4,20 @@ import time
 from collections import deque
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection
+
+
+class _NoDelayHTTPAdapter(HTTPAdapter):
+    """HTTP adapter enabling TCP_NODELAY and TCP keep-alive to avoid Nagle/Delayed-ACK spikes."""
+
+    def init_poolmanager(self, *args, **kwargs):
+        socket_options = list(HTTPConnection.default_socket_options) + [
+            (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+            (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+        ]
+        kwargs['socket_options'] = socket_options
+        return super().init_poolmanager(*args, **kwargs)
 
 ROBOT_IP_MAP = {1: "192.168.100.101", 2: "192.168.100.102", 3: "192.168.100.103"}
 PWM_NEUTRAL = 90
@@ -100,7 +114,7 @@ class RobotNetwork:
         )
         return self._enqueue_job(robot_hw_id, payload, pallet_action, blocking)
 
-    def send_velocity(self, robot_hw_id, linear_mm_s, angular_deg_s, pallet_action=0, blocking=False):
+    def send_velocity(self, robot_hw_id, linear_mm_s, angular_deg_s, pallet_action=0, blocking=False, stabilizer=None):
         if pallet_action not in (0, 1, 2):
             raise ValueError('Invalid pallet action')
         payload = dict(
@@ -108,13 +122,21 @@ class RobotNetwork:
             w=int(round(max(-180.0, min(180.0, float(angular_deg_s))))),
             action=pallet_action,
         )
+        if stabilizer is not None:
+            payload['stabilizer'] = 1 if stabilizer else 0
         return self._enqueue_job(robot_hw_id, payload, pallet_action, blocking)
+
+    def _create_session(self):
+        session = self._factory()
+        if hasattr(session, 'mount'):
+            session.mount('http://', _NoDelayHTTPAdapter(pool_connections=2, pool_maxsize=4))
+        if hasattr(session, 'headers') and hasattr(session.headers, 'update'):
+            session.headers.update({'Connection': 'keep-alive', 'Keep-Alive': 'timeout=5, max=10000000000'})
+        return session
 
     def _worker(self, hw):
         state = self._states[hw]
-        session = self._factory()
-        if hasattr(session, 'headers') and hasattr(session.headers, 'update'):
-            session.headers.update({'Connection': 'Keep-Alive', 'Keep-Alive': 'timeout=5, max=10000000000'})
+        session = self._create_session()
         try:
             while True:
                 with self._cv:
@@ -129,13 +151,15 @@ class RobotNetwork:
                         if self._halted or state['failed']:
                             continue
                         last_exc = None
-                        for attempt in range(3):
+                        allow_ip_scan = (state['stats']['sent'] == 0) or (state['consecutive_failures'] >= 3)
+                        max_attempts = 3 if allow_ip_scan else 2
+                        for attempt in range(max_attempts):
                             if self._halted:
                                 break
                             t_req = time.monotonic()
                             try:
                                 response = session.post(self._url(hw, '/cmd'),
-                                                        data=job['payload'], timeout=0.55)
+                                                        data=job['payload'], timeout=0.35)
                                 self._check_response(response, '/cmd')
                                 rtt = max(0.0, time.monotonic() - t_req)
                                 state['rtt_s'] = 0.7 * state['rtt_s'] + 0.3 * rtt
@@ -144,14 +168,19 @@ class RobotNetwork:
                                 break
                             except requests.RequestException as exc:
                                 last_exc = exc
-                                if attempt == 0:
+                                try:
+                                    session.close()
+                                except Exception:
+                                    pass
+                                session = self._create_session()
+                                if attempt == 0 and allow_ip_scan:
                                     for ip in self._candidate_ips(hw)[1:]:
                                         if self._halted:
                                             break
                                         t_cand = time.monotonic()
                                         try:
                                             response = session.post(f"http://{ip}/cmd",
-                                                                    data=job['payload'], timeout=0.55)
+                                                                    data=job['payload'], timeout=0.35)
                                             self._check_response(response, '/cmd')
                                             rtt = max(0.0, time.monotonic() - t_cand)
                                             state['rtt_s'] = 0.7 * state['rtt_s'] + 0.3 * rtt
@@ -164,7 +193,7 @@ class RobotNetwork:
                                             last_exc = cand_exc
                                     if job['ok']:
                                         break
-                                if attempt >= 2 and last_exc is not None:
+                                if attempt >= max_attempts - 1 and last_exc is not None:
                                     raise last_exc
                         if job['ok']:
                             if state['reconnecting']:
@@ -237,22 +266,26 @@ class RobotNetwork:
             except Exception as exc:
                 print(f'[STOP] R{hw}: HTTP stop failed ({exc}); watchdog remains fallback')
         threads = [threading.Thread(target=stop, args=(hw,), daemon=True)
-                   for hw, state in self._states.items() if state['engaged']]
+                   for hw, state in self._states.items()
+                   if state['engaged'] and state['stats']['sent'] > 0]
         for worker in threads:
             worker.start()
         if blocking:
             for worker in threads:
                 worker.join(timeout=2.0)
 
-    def ping(self, hw):
-
-        try:
-            response = requests.get(self._url(hw, '/'), timeout=0.5)
-            self._check_response(response, '/')
-            return True
-        except Exception as exc:
-            print(f'[HTTP] R{hw}: {exc}')
-            return False
+    def ping(self, hw, timeout=0.4):
+        last_exc = None
+        for ip in self._candidate_ips(hw):
+            try:
+                response = requests.get(f"http://{ip}/", timeout=timeout)
+                self._check_response(response, '/')
+                self._ip_map[hw] = ip
+                return True
+            except Exception as exc:
+                last_exc = exc
+        print(f'[HTTP] R{hw}: {last_exc}')
+        return False
 
     def ping_all(self):
         return {hw: self.ping(hw) for hw in self._ip_map}
@@ -260,6 +293,13 @@ class RobotNetwork:
     def get_rtt(self, hw):
         state = self._states.get(hw)
         return float(state['rtt_s']) if state is not None else 0.04
+
+    def get_imu(self, hw):
+        with self._cv:
+            state = self._states.get(hw)
+            if state is None:
+                return None, None
+            return state['imu_yaw'], state['imu_gz']
 
     @staticmethod
     def _parse_imu_reply(state, response):

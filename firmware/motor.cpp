@@ -34,7 +34,9 @@ int wheelSpeedToPwm(float vMmS, int minRunPwm, int refPwm) {
   }
   int mag = 0;
   if (absV < MOTOR_MIN_LINEAR_SPEED_MM_S) {
-    mag = (int)roundf((absV / MOTOR_MIN_LINEAR_SPEED_MM_S) * (float)minRunPwm);
+    const float lowFloor = 0.85f * (float)minRunPwm;
+    const float frac = absV / fmaxf(MOTOR_MIN_LINEAR_SPEED_MM_S, 1.0f);
+    mag = (int)roundf(lowFloor + frac * ((float)minRunPwm - lowFloor));
   } else {
     const float span = fmaxf(MOTOR_REF_SPEED_MM_S - MOTOR_MIN_LINEAR_SPEED_MM_S, 1.0f);
     const float frac = (absV - MOTOR_MIN_LINEAR_SPEED_MM_S) / span;
@@ -275,17 +277,23 @@ void motorTask() {
     if (stabilizerEnabled && imuIsReady()) {
       const float gyroZ = imuGyroZDegreesPerSecond();
       const float wErr = desiredW - gyroZ;
+      const float dynMaxDiff = constrain(45.0f + fabsf(desiredW) * 2.5f,
+                                         45.0f, IMU_YAW_RATE_MAX_DIFF_MM_S);
       const float pTerm = IMU_YAW_RATE_KP * wErr;
-      const float maxI = IMU_YAW_RATE_MAX_DIFF_MM_S / IMU_YAW_RATE_KI;
-      const float nextI = constrain(yawRateIntegral + wErr * dt, -maxI, maxI);
-      const float rawDiff = pTerm + IMU_YAW_RATE_KI * nextI;
-      if (!((rawDiff > IMU_YAW_RATE_MAX_DIFF_MM_S && wErr > 0.0f) ||
-            (rawDiff < -IMU_YAW_RATE_MAX_DIFF_MM_S && wErr < 0.0f))) {
-        yawRateIntegral = nextI;
+      const float maxI = dynMaxDiff / IMU_YAW_RATE_KI;
+      if (fabsf(wErr) < IMU_YAW_DEADBAND_DPS) {
+        yawRateIntegral *= 0.96f;
+      } else {
+        const float nextI = constrain(yawRateIntegral + wErr * dt, -maxI, maxI);
+        const float rawDiff = pTerm + IMU_YAW_RATE_KI * nextI;
+        if (!((rawDiff > dynMaxDiff && wErr > 0.0f) ||
+              (rawDiff < -dynMaxDiff && wErr < 0.0f))) {
+          yawRateIntegral = nextI;
+        }
       }
+      yawRateIntegral = constrain(yawRateIntegral, -maxI, maxI);
       const float diffCorr = constrain(pTerm + IMU_YAW_RATE_KI * yawRateIntegral,
-                                       -IMU_YAW_RATE_MAX_DIFF_MM_S,
-                                       IMU_YAW_RATE_MAX_DIFF_MM_S);
+                                       -dynMaxDiff, dynMaxDiff);
       vLeft -= diffCorr;
       vRight += diffCorr;
     }

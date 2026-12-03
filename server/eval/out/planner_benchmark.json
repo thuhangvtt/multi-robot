@@ -1,0 +1,38 @@
+{
+  "1": {
+    "num_robots": 1,
+    "layouts": 50,
+    "success_count": 50,
+    "success_rate_pct": 100.0,
+    "collision_count": 0,
+    "collision_rate_pct": 0.0,
+    "avg_time_ms": 78.25,
+    "max_time_ms": 341.59,
+    "p95_time_ms": 227.46,
+    "min_clearance_mm": null
+  },
+  "2": {
+    "num_robots": 2,
+    "layouts": 50,
+    "success_count": 47,
+    "success_rate_pct": 94.0,
+    "collision_count": 3,
+    "collision_rate_pct": 6.4,
+    "avg_time_ms": 1265.51,
+    "max_time_ms": 11375.34,
+    "p95_time_ms": 3359.01,
+    "min_clearance_mm": 156.9
+  },
+  "3": {
+    "num_robots": 3,
+    "layouts": 50,
+    "success_count": 36,
+    "success_rate_pct": 72.0,
+    "collision_count": 6,
+    "collision_rate_pct": 16.7,
+    "avg_time_ms": 1577.4,
+    "max_time_ms": 11857.88,
+    "p95_time_ms": 7403.04,
+    "min_clearance_mm": 154.6
+  }
+}

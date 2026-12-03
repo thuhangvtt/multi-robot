@@ -82,6 +82,7 @@ class PlannerService:
         pallet_poses: list,
         goal_poses: list,
         obstacle_poses=None,
+        reserved_paths=None,
     ) -> list:
 
         try:
@@ -114,7 +115,7 @@ class PlannerService:
                 return [[] for _ in range(self.num_robots)]
 
             raw_paths = self._coordinator.generate_paths(
-                map_size, robot_poses, pallet_poses, goal_poses, obstacle_poses or []
+                map_size, robot_poses, pallet_poses, goal_poses, obstacle_poses or [], reserved_paths or []
             )
             self.last_assignments = list(self._coordinator.get_task_assignments())
             if not any(raw_paths):

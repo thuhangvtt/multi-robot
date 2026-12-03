@@ -8,13 +8,15 @@ from constants import debugPrint
 
 _aruco_dict = cv.aruco.getPredefinedDictionary(cv.aruco.DICT_4X4_50)
 _aruco_params = cv.aruco.DetectorParameters()
-_aruco_params.adaptiveThreshWinSizeMin = 3
+_aruco_params.adaptiveThreshWinSizeMin = 5
 _aruco_params.adaptiveThreshWinSizeMax = 23
-_aruco_params.adaptiveThreshWinSizeStep = 10
+_aruco_params.adaptiveThreshWinSizeStep = 6
 _aruco_params.minMarkerPerimeterRate = 0.01
 _aruco_params.maxMarkerPerimeterRate = 4.0
 _aruco_params.polygonalApproxAccuracyRate = 0.08
 _aruco_params.perspectiveRemoveIgnoredMarginPerCell = 0.13
+_aruco_params.perspectiveRemovePixelPerCell = 8
+_aruco_params.errorCorrectionRate = 0.8
 _aruco_params.cornerRefinementMethod = cv.aruco.CORNER_REFINE_SUBPIX
 _aruco_detector = cv.aruco.ArucoDetector(_aruco_dict, _aruco_params)
 
@@ -90,6 +92,29 @@ class CV_Fiducial:
         self._viz_homography_M = None
         self._viz_scale = None
         self._viz_size = None
+        self._clahe = cv.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        self._raw_marker_centers = {}
+        self._marker_seen_streak = {}
+        self._clahe_frame_counter = 0
+        self._clahe_confirm_frames = 0
+        self._camera_pos_sandbox = None
+
+    def _apply_height_parallax(self, fiducial_id, center_x, center_y):
+        if self._camera_pos_sandbox is None:
+            return center_x, center_y
+        if fiducial_id in constants.ROBOT_FIDUCIALS:
+            z_mm = float(getattr(constants, 'CV_ROBOT_MARKER_HEIGHT_MM', 0.0))
+        elif fiducial_id in constants.PALLET_FIDUCIALS:
+            z_mm = float(getattr(constants, 'CV_PALLET_MARKER_HEIGHT_MM', 0.0))
+        else:
+            z_mm = 0.0
+        if z_mm <= 0.0:
+            return center_x, center_y
+        cam_x, cam_y, cam_h = self._camera_pos_sandbox
+        if cam_h <= z_mm + 10.0:
+            return center_x, center_y
+        scale = max(0.5, 1.0 - (z_mm / cam_h))
+        return cam_x + (center_x - cam_x) * scale, cam_y + (center_y - cam_y) * scale
 
     def _apply_center_offset(self, fiducial_id, center_x, center_y, orientation):
 
@@ -251,10 +276,11 @@ class CV_Fiducial:
             marker_center = _marker_center_from_corners(corners)
             centerX = float(marker_center[0])
             centerY = float(marker_center[1])
+            centerX, centerY = self._apply_height_parallax(fiducial_id, centerX, centerY)
 
             orientation = math.atan2(
-                float(topLeft_f[1] - bottomLeft_f[1]),
-                float(topLeft_f[0] - bottomLeft_f[0]),
+                float((topLeft_f[1] - bottomLeft_f[1]) + (topRight_f[1] - bottomRight_f[1])),
+                float((topLeft_f[0] - bottomLeft_f[0]) + (topRight_f[0] - bottomRight_f[0])),
             )
             orientation += math.pi / 2
             orientation = math.atan2(math.sin(orientation), math.cos(orientation))
@@ -291,7 +317,21 @@ class CV_Fiducial:
             self._observed_ids.clear()
             raise
 
-    def cv_fiducial_localizeFromRaw(self, raw_undistorted_frame, captured_at=None):
+    def _project_raw_corners(self, marker_corner, undistort_corners=False):
+        pts = marker_corner.reshape((-1, 1, 2)).astype(np.float32)
+        cx = float(pts[:, 0, 0].mean())
+        cy = float(pts[:, 0, 1].mean())
+        if undistort_corners and constants.CV_USE_CAMERA_CALIBRATION:
+            pts = cv.undistortPoints(
+                pts,
+                constants.CAMERA_MATRIX,
+                constants.DISTORTION_COEFFICIENTS,
+                P=constants.CAMERA_MATRIX,
+            )
+        warped = cv.perspectiveTransform(pts, self._homography_M).reshape((4, 2))
+        return (cx, cy), warped
+
+    def cv_fiducial_localizeFromRaw(self, raw_undistorted_frame, captured_at=None, undistort_corners=False):
         """Detect markers directly in camera resolution and project corners with cached homography."""
         if self._homography_M is None:
             raise RuntimeError("Sandbox homography has not been initialized")
@@ -301,13 +341,102 @@ class CV_Fiducial:
                 if raw_undistorted_frame.ndim == 3 else raw_undistorted_frame
             )
             corner_list, fiducial_ids, _ = _aruco_detector.detectMarkers(detect_img)
-            sandbox_corners = []
+            raw_by_fid = {}
+            detected_list = [] if fiducial_ids is None else [int(x) for x in np.asarray(fiducial_ids).flatten()]
             if corner_list is not None and len(corner_list) > 0:
-                for marker_corner in corner_list:
-                    pts = marker_corner.reshape((-1, 1, 2)).astype(np.float32)
-                    warped = cv.perspectiveTransform(pts, self._homography_M).reshape((4, 2))
-                    sandbox_corners.append(warped)
-            self._update_markers_from_sandbox_corners(sandbox_corners, fiducial_ids, captured_at)
+                for marker_corner, det_fid in zip(corner_list, detected_list):
+                    if det_fid not in raw_by_fid:
+                        center_xy, warped = self._project_raw_corners(marker_corner, undistort_corners)
+                        self._raw_marker_centers[det_fid] = center_xy
+                        raw_by_fid[det_fid] = warped
+
+            known_roi_ids = set(constants.ROBOT_FIDUCIALS) | set(constants.PALLET_FIDUCIALS)
+            missing_known = {
+                int(fid) for fid in known_roi_ids
+                if int(fid) in self.cv_fiducial_markerDict and int(fid) not in raw_by_fid
+            }
+            if missing_known:
+                h_img, w_img = detect_img.shape[:2]
+                roi_half = 120
+                for mfid in missing_known:
+                    missed = self.marker_missed_frames(mfid)
+                    cached_xy = self._raw_marker_centers.get(mfid)
+                    if cached_xy is not None and (missed < 15 or missed % 3 == 0):
+                        cx_i, cy_i = int(round(cached_xy[0])), int(round(cached_xy[1]))
+                        x0 = max(0, cx_i - roi_half)
+                        y0 = max(0, cy_i - roi_half)
+                        x1 = min(w_img, cx_i + roi_half)
+                        y1 = min(h_img, cy_i + roi_half)
+                        if x1 - x0 >= 32 and y1 - y0 >= 32:
+                            roi_clahe = self._clahe.apply(detect_img[y0:y1, x0:x1])
+                            r_corners, r_ids, _ = _aruco_detector.detectMarkers(roi_clahe)
+                            if r_ids is not None and r_corners is not None:
+                                for mc, r_fid in zip(r_corners, np.asarray(r_ids).flatten()):
+                                    r_int = int(r_fid)
+                                    if r_int == mfid and r_int not in raw_by_fid:
+                                        pts_roi = mc.reshape((-1, 1, 2)).astype(np.float32)
+                                        pts_roi[:, 0, 0] += float(x0)
+                                        pts_roi[:, 0, 1] += float(y0)
+                                        center_xy, warped = self._project_raw_corners(pts_roi, undistort_corners)
+                                        self._raw_marker_centers[r_int] = center_xy
+                                        raw_by_fid[r_int] = warped
+                                        break
+
+            self._clahe_frame_counter += 1
+            still_missing_robot = any(
+                int(fid) in self.cv_fiducial_markerDict and int(fid) not in raw_by_fid
+                for fid in constants.ROBOT_FIDUCIALS
+            )
+            seen_pallets = sum(1 for fid in raw_by_fid if fid in constants.PALLET_FIDUCIALS)
+            seen_goals = sum(1 for fid in raw_by_fid if fid in constants.GOAL_FIDUCIALS)
+            missing_known_pg = any(
+                int(fid) in self.cv_fiducial_markerDict and int(fid) not in raw_by_fid
+                for fid in (list(constants.PALLET_FIDUCIALS) + list(constants.GOAL_FIDUCIALS))
+            )
+            fast_clahe = (
+                self._clahe_confirm_frames > 0
+                or (
+                    (self._clahe_frame_counter % 12 == 0)
+                    and (still_missing_robot or missing_known_pg or seen_pallets < 1 or seen_goals < 1)
+                )
+            )
+            slow_clahe = (
+                (self._clahe_frame_counter % 60 == 0)
+                and (seen_pallets < len(constants.PALLET_FIDUCIALS))
+            )
+            if self._clahe_confirm_frames > 0:
+                self._clahe_confirm_frames -= 1
+            if fast_clahe or slow_clahe:
+                clahe_img = self._clahe.apply(detect_img)
+                fb_corners, fb_ids, _ = _aruco_detector.detectMarkers(clahe_img)
+                if fb_ids is not None and fb_corners is not None and len(fb_corners) > 0:
+                    allowed_ids = set(constants.ROBOT_FIDUCIALS) | set(constants.PALLET_FIDUCIALS) | set(constants.GOAL_FIDUCIALS)
+                    burst_ids = set(constants.ROBOT_FIDUCIALS) | set(constants.PALLET_FIDUCIALS)
+                    for mc, fb_fid in zip(fb_corners, np.asarray(fb_ids).flatten()):
+                        fb_int = int(fb_fid)
+                        if fb_int in allowed_ids and fb_int not in raw_by_fid:
+                            center_xy, warped = self._project_raw_corners(mc, undistort_corners)
+                            self._raw_marker_centers[fb_int] = center_xy
+                            raw_by_fid[fb_int] = warped
+                            if fb_int in burst_ids and fb_int not in self.cv_fiducial_markerDict:
+                                self._clahe_confirm_frames = max(self._clahe_confirm_frames, 4)
+
+            for fid in list(self._marker_seen_streak.keys()):
+                if fid not in raw_by_fid:
+                    self._marker_seen_streak[fid] = 0
+            for fid in raw_by_fid:
+                self._marker_seen_streak[fid] = self._marker_seen_streak.get(fid, 0) + 1
+
+            confirm_set = set(constants.ROBOT_FIDUCIALS) | set(constants.PALLET_FIDUCIALS)
+            accepted_fids = []
+            sandbox_corners = []
+            for fid, warped in raw_by_fid.items():
+                if fid in confirm_set and fid not in self.cv_fiducial_markerDict and self._marker_seen_streak.get(fid, 0) < 3:
+                    continue
+                accepted_fids.append(fid)
+                sandbox_corners.append(warped)
+
+            self._update_markers_from_sandbox_corners(sandbox_corners, accepted_fids, captured_at)
         except Exception as e:
             print(f"[CV_Fiducial] LỖI: cv_fiducial_localizeFromRaw: {e}")
             print(traceback.format_exc())
@@ -406,6 +535,46 @@ class CV_Fiducial:
             self._viz_homography_M = None
             self._viz_scale = None
             self._viz_size = None
+            self._camera_pos_sandbox = None
+            try:
+                obj_pts = np.column_stack([
+                    destination_corners.astype(np.float64),
+                    np.zeros((4, 1), dtype=np.float64),
+                ])
+                img_pts = fiducial_corners.astype(np.float64).reshape((4, 1, 2))
+                cam_k = np.array(constants.CAMERA_MATRIX, dtype=np.float64).copy()
+                if image_frame is not None and hasattr(image_frame, "shape") and len(image_frame.shape) >= 2:
+                    h_img, w_img = int(image_frame.shape[0]), int(image_frame.shape[1])
+                    calib_w, calib_h = constants.CV_CAMERA_CALIBRATION_SIZE
+                    if w_img > 0 and h_img > 0 and (w_img, h_img) != (calib_w, calib_h):
+                        cam_k[0, :] *= float(w_img) / float(calib_w)
+                        cam_k[1, :] *= float(h_img) / float(calib_h)
+                dist_pnp = (
+                    np.zeros((1, 5), dtype=np.float64)
+                    if constants.CV_USE_CAMERA_CALIBRATION
+                    else np.asarray(constants.DISTORTION_COEFFICIENTS, dtype=np.float64)
+                )
+                ok_pnp, rvec, tvec = cv.solvePnP(
+                    obj_pts, img_pts, cam_k, dist_pnp, flags=cv.SOLVEPNP_IPPE
+                )
+                if not ok_pnp:
+                    ok_pnp, rvec, tvec = cv.solvePnP(
+                        obj_pts, img_pts, cam_k, dist_pnp, flags=cv.SOLVEPNP_ITERATIVE
+                    )
+                if ok_pnp:
+                    rot_m, _ = cv.Rodrigues(rvec)
+                    cam_pos = (-rot_m.T @ tvec).flatten()
+                    cam_h = abs(float(cam_pos[2]))
+                    if 500.0 <= cam_h <= 6000.0 and math.isfinite(cam_pos[0]) and math.isfinite(cam_pos[1]):
+                        self._camera_pos_sandbox = (float(cam_pos[0]), float(cam_pos[1]), cam_h)
+                        z_r = float(getattr(constants, 'CV_ROBOT_MARKER_HEIGHT_MM', 0.0))
+                        z_p = float(getattr(constants, 'CV_PALLET_MARKER_HEIGHT_MM', 0.0))
+                        print(
+                            f"[CV] 3D parallax OK: cam=({cam_pos[0]:.0f},{cam_pos[1]:.0f}), "
+                            f"H={cam_h:.0f}mm (Z_robot={z_r:.0f}mm, Z_pallet={z_p:.0f}mm)"
+                        )
+            except Exception as pnp_err:
+                print(f"[CV][WARN] 3D parallax solvePnP failed: {pnp_err}")
 
             corner_ids = (top_left_id, top_right_id, bottom_right_id, bottom_left_id)
             self.cv_fiducial_warpedCornerMarkerDict = {}

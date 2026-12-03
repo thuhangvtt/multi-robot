@@ -62,50 +62,100 @@ std::vector<int> TaskAssigner::assign_pallets_to_robots_heuristic(
     std::vector<std::vector<double>> pallet_and_goal_poses)
 {
     int n_robots = (int)robot_poses.size();
-    std::vector<int>  task_assignments(n_robots, -1);
-    std::vector<bool> robot_assigned(n_robots, false);
+    int n_tasks = (int)pallet_and_goal_poses.size();
+    std::vector<int> result(n_robots, -1);
 
-    std::vector<std::vector<double>> pallet_to_robot_distances;
-    for (int i = 0; i < (int)pallet_and_goal_poses.size(); i++)
-    {
-        std::vector<double> distances;
-        for (int j = 0; j < n_robots; j++)
-        {
-            double dx = pallet_and_goal_poses[i][0] - robot_poses[j][0];
-            double dy = pallet_and_goal_poses[i][1] - robot_poses[j][1];
-            distances.push_back(std::sqrt(dx * dx + dy * dy));
-        }
-        pallet_to_robot_distances.push_back(distances);
-    }
-
-    for (int i = 0; i < (int)pallet_and_goal_poses.size(); i++)
+    std::vector<int> available_tasks;
+    for (int i = 0; i < n_tasks; i++)
     {
         if (std::find(this->dropped_off_pallets.begin(),
-                      this->dropped_off_pallets.end(), i) != this->dropped_off_pallets.end())
+                      this->dropped_off_pallets.end(), i) == this->dropped_off_pallets.end())
         {
-            continue;
+            available_tasks.push_back(i);
         }
+    }
+    if (n_robots == 0 || available_tasks.empty())
+    {
+        return result;
+    }
 
-        int    closest_robot          = -1;
-        double closest_robot_distance = 1000000.0;
-
-        for (int j = 0; j < n_robots; j++)
+    int m = (int)available_tasks.size();
+    std::vector<std::vector<double>> dist(n_robots, std::vector<double>(m, 0.0));
+    for (int r = 0; r < n_robots; r++)
+    {
+        for (int k = 0; k < m; k++)
         {
-            if (pallet_to_robot_distances[i][j] < closest_robot_distance && !robot_assigned[j])
-            {
-                closest_robot          = j;
-                closest_robot_distance = pallet_to_robot_distances[i][j];
-            }
-        }
-
-        if (closest_robot != -1)
-        {
-            task_assignments[closest_robot] = i;
-            robot_assigned[closest_robot]   = true;
+            int ti = available_tasks[k];
+            double dx = pallet_and_goal_poses[ti][0] - robot_poses[r][0];
+            double dy = pallet_and_goal_poses[ti][1] - robot_poses[r][1];
+            dist[r][k] = std::sqrt(dx * dx + dy * dy);
         }
     }
 
-    return task_assignments;
+    if (n_robots <= 6 && m <= 10)
+    {
+        int target_matches = std::min(n_robots, m);
+        double best_cost = 1e18;
+        std::vector<int> best_assign(n_robots, -1);
+        std::vector<int> cur_assign(n_robots, -1);
+        std::vector<bool> used_task(m, false);
+
+        auto search = [&](auto &self, int r, int matched, double cost) -> void {
+            if (cost >= best_cost)
+                return;
+            if (matched == target_matches)
+            {
+                best_cost = cost;
+                best_assign = cur_assign;
+                return;
+            }
+            int remaining_robots = n_robots - r;
+            int needed = target_matches - matched;
+            if (remaining_robots < needed)
+                return;
+
+            for (int k = 0; k < m; k++)
+            {
+                if (used_task[k])
+                    continue;
+                used_task[k] = true;
+                cur_assign[r] = available_tasks[k];
+                self(self, r + 1, matched + 1, cost + dist[r][k]);
+                cur_assign[r] = -1;
+                used_task[k] = false;
+            }
+            if (remaining_robots > needed)
+            {
+                cur_assign[r] = -1;
+                self(self, r + 1, matched, cost);
+            }
+        };
+
+        search(search, 0, 0, 0.0);
+        return best_assign;
+    }
+
+    // Greedy fallback for large robot/task counts
+    std::vector<bool> robot_assigned(n_robots, false);
+    for (int k = 0; k < m; k++)
+    {
+        int closest_robot = -1;
+        double closest_dist = 1e18;
+        for (int r = 0; r < n_robots; r++)
+        {
+            if (!robot_assigned[r] && dist[r][k] < closest_dist)
+            {
+                closest_robot = r;
+                closest_dist = dist[r][k];
+            }
+        }
+        if (closest_robot != -1)
+        {
+            result[closest_robot] = available_tasks[k];
+            robot_assigned[closest_robot] = true;
+        }
+    }
+    return result;
 }
 
 void TaskAssigner::reset()

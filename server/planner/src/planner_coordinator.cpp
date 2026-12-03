@@ -112,6 +112,31 @@ void PlannerCoordinator::set_pallet_and_goal_poses(
     }
 }
 
+void PlannerCoordinator::set_reserved_paths(
+    std::vector<std::vector<std::vector<double>>> reserved_paths)
+{
+    this->reserved_paths.clear();
+    for (const auto &path : reserved_paths)
+    {
+        std::vector<std::vector<double>> conv;
+        for (const auto &wp : path)
+        {
+            if (wp.size() < 5) continue;
+            conv.push_back({
+                std::round(wp[0] / 10.0),
+                std::round(wp[1] / 10.0),
+                wp[2],
+                wp[3],
+                wp[4],
+            });
+        }
+        if (!conv.empty())
+        {
+            this->reserved_paths.push_back(std::move(conv));
+        }
+    }
+}
+
 int PlannerCoordinator::plan()
 {
     int n_robots = (int)this->robot_poses.size();
@@ -145,6 +170,10 @@ int PlannerCoordinator::plan()
             this->robot_poses[i][2],
             0.0, 2.0
         }};
+    }
+    for (const auto &rp : this->reserved_paths)
+    {
+        this->paths.push_back(rp);
     }
 
     for (int i = 0; i < n_robots; i++)
@@ -196,8 +225,9 @@ int PlannerCoordinator::plan()
 std::vector<std::vector<std::vector<double>>> PlannerCoordinator::get_paths()
 {
     std::vector<std::vector<std::vector<double>>> result;
+    int count = std::min((int)this->paths.size(), (int)this->robot_poses.size());
 
-    for (int i = 0; i < (int)this->paths.size(); i++)
+    for (int i = 0; i < count; i++)
     {
         std::vector<std::vector<double>> robot_path;
         for (int j = 0; j < (int)this->paths[i].size(); j++)
@@ -233,9 +263,19 @@ std::vector<std::vector<std::vector<double>>> PlannerCoordinator::generate_paths
     std::vector<std::vector<double>> robot_poses,
     std::vector<std::vector<double>> pallet_poses,
     std::vector<std::vector<double>> goal_poses,
-    std::vector<std::vector<double>> obstacle_poses)
+    std::vector<std::vector<double>> obstacle_poses,
+    std::vector<std::vector<std::vector<double>>> reserved_paths)
 {
-    auto occupied_poses = pallet_poses;
+    std::vector<std::vector<double>> occupied_poses;
+    for (const auto &p : pallet_poses)
+    {
+        if (p.size() < 3) continue;
+        occupied_poses.push_back({
+            p[0] + PALLET_DOCK_OFFSET_CM * 10.0 * std::cos(p[2]),
+            p[1] - PALLET_DOCK_OFFSET_CM * 10.0 * std::sin(p[2]),
+            p[2]
+        });
+    }
     occupied_poses.insert(occupied_poses.end(), obstacle_poses.begin(), obstacle_poses.end());
     std::vector<std::vector<int>> map = generate_map(map_size[0], map_size[1], occupied_poses);
     this->set_map(map);
@@ -255,6 +295,7 @@ std::vector<std::vector<std::vector<double>>> PlannerCoordinator::generate_paths
         });
     }
     this->set_pallet_and_goal_poses(pallet_and_goal_poses);
+    this->set_reserved_paths(reserved_paths);
 
     this->plan();
     return this->get_paths();
@@ -262,12 +303,10 @@ std::vector<std::vector<std::vector<double>>> PlannerCoordinator::generate_paths
 
 void PlannerCoordinator::print_paths()
 {
-    for (int i = 0; i < (int)this->paths.size(); i++)
+    int count = std::min((int)this->paths.size(), (int)this->motion_planners.size());
+    for (int i = 0; i < count; i++)
     {
         std::cout << "[PlannerCoordinator] Quy dao cho robot " << i << ":" << std::endl;
-        if (i < (int)this->motion_planners.size())
-        {
-            this->motion_planners[i]->print_path();
-        }
+        this->motion_planners[i]->print_path();
     }
 }

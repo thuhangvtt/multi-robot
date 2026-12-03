@@ -26,6 +26,7 @@ class CV:
         self._undistort_map1 = None
         self._undistort_map2 = None
         self._undistort_size = None
+        self._latest_bgr_raw = None
 
     def _open_camera_stream(self, candidates, max_retries=4):
 
@@ -37,10 +38,20 @@ class CV:
                     except Exception:
                         continue
                     if cap.isOpened():
+                        try:
+                            cap.set(cv.CAP_PROP_FOURCC, cv.VideoWriter_fourcc(*'MJPG'))
+                            cap.set(cv.CAP_PROP_AUTOFOCUS, 0)
+                        except Exception:
+                            pass
                         if constants.CV_USE_CAMERA_CALIBRATION and constants.CV_CAMERA_CALIBRATION_SIZE:
                             width, height = constants.CV_CAMERA_CALIBRATION_SIZE
                             cap.set(cv.CAP_PROP_FRAME_WIDTH, width)
                             cap.set(cv.CAP_PROP_FRAME_HEIGHT, height)
+                        try:
+                            cap.set(cv.CAP_PROP_BUFFERSIZE, 1)
+                            cap.set(cv.CAP_PROP_FPS, 30)
+                        except Exception:
+                            pass
 
                         ret, test_frame = cap.read()
                         if ret and test_frame is not None:
@@ -193,13 +204,19 @@ class CV:
                 frame, frame_id, captured_at = self._cvImage, self._frame_id, self._captured_at
             if frame_id == self._localized_frame_id:
                 return False
-            self.latestImageRaw = self._prepare_frame(frame)
+            self._latest_bgr_raw = frame
+            self.latestImageRaw = None
 
-            if self.latestImageRaw is None:
+            gray = cv.cvtColor(frame, cv.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+            if gray is None:
                 debugPrint("[CV] No image captured")
                 return False
 
-            self.cv_fiducial.cv_fiducial_localizeFromRaw(self.latestImageRaw, captured_at)
+            self.cv_fiducial.cv_fiducial_localizeFromRaw(
+                gray,
+                captured_at,
+                undistort_corners=constants.CV_USE_CAMERA_CALIBRATION,
+            )
             self.latestSandboxImage = None
             self._localized_frame_id = frame_id
             self._localized_at = captured_at
@@ -275,6 +292,8 @@ class CV:
 
     def cv_getDisplayImage(self, scale=None):
         scale = constants.CV_VIZ_SCALE if scale is None else float(scale)
+        if self.latestImageRaw is None and self._latest_bgr_raw is not None:
+            self.latestImageRaw = self._prepare_frame(self._latest_bgr_raw)
         if self.latestImageRaw is not None and self.cv_fiducial._homography_M is not None:
             return self.cv_fiducial.cv_fiducial_buildDisplayImage(self.latestImageRaw, scale=scale)
         sandbox = self.latestSandboxImage
@@ -287,6 +306,8 @@ class CV:
         return frame
 
     def cv_getLatestSandboxImage(self):
+        if self.latestImageRaw is None and self._latest_bgr_raw is not None:
+            self.latestImageRaw = self._prepare_frame(self._latest_bgr_raw)
         if self.latestSandboxImage is None and self.latestImageRaw is not None and self.cv_fiducial._homography_M is not None:
             self.latestSandboxImage = self.cv_fiducial.cv_fiducial_flattenSandboxImage(self.latestImageRaw)
         return self.latestSandboxImage

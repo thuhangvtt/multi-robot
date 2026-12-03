@@ -22,18 +22,56 @@ PALLET_ALIGN_THETA_THRESH = 0.065
 ALIGN_SETTLE_TIME_S       = 0.20
 ALIGN_MAX_TIME_S          = 4.0
 INSERT_MAX_TIME_S         = 3.5
-PALLET_ENTRY_HEADING_MAX  = 0.50
+PALLET_ENTRY_HEADING_MAX  = 0.34
+PALLET_ENTRY_LATERAL_MAX_MM = 12.5
+PALLET_INSERT_ABORT_SHIFT_MM = 55.0
+PALLET_INSERT_ABORT_ROT_RAD = 0.65
 PALLET_LIFT_ALIGN_MAX     = 0.15
 PALLET_LIFT_LATERAL_MAX_MM = 22.0
 PALLET_OVERSHOOT_DIST_MM  = 85.0
 PALLET_OVERSHOOT_ALPHA    = 1.2
-BACKOFF_SPEED_MM_S        = 42.0
+BACKOFF_SPEED_MM_S        = 48.0
 BACKOFF_CLEAR_DIST_MM     = 105.0
 BACKOFF_MAX_TIME_S        = 2.2
 MAX_DOCK_RETRIES          = 2
-NEAR_PALLET_DIST_MM       = 120.0
-NEAR_PALLET_MAX_SPEED_MM_S = 44.0
+NEAR_PALLET_DIST_MM       = 260.0
+NEAR_PALLET_MAX_SPEED_MM_S = 36.0
+NEAR_PALLET_MAX_BOOST_SPEED_MM_S = 50.0
+NEAR_PALLET_STALL_BREAKAWAY_MM_S = 62.0
 IN_PLACE_RECOVERY_ALPHA   = 1.20
+GOAL_RETREAT_DIST_MM      = 150.0
+GOAL_RETREAT_SPEED_MM_S   = 80.0
+GOAL_RETREAT_LEGACY_PWM   = 76
+GOAL_RETREAT_MAX_TIME_S   = 4.5
+GOAL_RETREAT_MIN_WALL_MM  = 110.0
+INSERT_BASE_SPEED_MM_S    = 40.0
+INSERT_MIN_SPEED_MM_S     = 30.0
+INSERT_MAX_SPEED_MM_S     = 60.0
+INSERT_HEADING_DEADBAND_RAD = 0.065
+INSERT_STRAIGHT_LOCK_REM_MM = 30.0
+CARRY_MAX_STRAIGHT_SPEED_MM_S  = 48.0
+CARRY_MAX_ANGULAR_SPEED_RAD_S  = 0.72
+CARRY_MAX_ACCEL_MM_S2          = 60.0
+CARRY_MAX_DECEL_MM_S2          = 110.0
+CARRY_MAX_ANG_ACCEL_RAD_S2     = 1.10
+CARRY_GOAL_TAPER_DIST_MM       = 115.0
+CARRY_GOAL_MIN_SPEED_MM_S      = 26.0
+DRIVE_MAX_ACCEL_MM_S2          = 160.0
+DRIVE_MAX_DECEL_MM_S2          = 220.0
+DRIVE_MAX_ANG_ACCEL_RAD_S2     = 3.5
+MARKER_COAST_MIN_SPEED_MM_S    = 22.0
+COLLISION_STOP_DIST_MM    = 220.0
+COLLISION_RESUME_DIST_MM  = 250.0
+COLLISION_EMERGENCY_DIST_MM = 155.0
+COLLISION_PARKED_LATERAL_MM = 135.0
+COLLISION_PARKED_STOP_MM    = 230.0
+COLLISION_SINGLE_CARRY_EMERGENCY_MM = 185.0
+COLLISION_BOTH_CARRY_EMERGENCY_MM   = 235.0
+COLLISION_BOTH_CARRY_STOP_MM        = 285.0
+COLLISION_BOTH_CARRY_RESUME_MM      = 315.0
+DEADLOCK_YIELD_TRIGGER_S    = 2.5
+DEADLOCK_BACKOFF_DURATION_S = 2.0
+DEADLOCK_BACKOFF_SPEED_MM_S = 48.0
 LIFT_HOLD_TIME_S          = constants.CONTROLS_PALLET_ACTION_TIME_THRESHOLD
 
 STATE_IDLE              = "IDLE"
@@ -45,7 +83,16 @@ STATE_FAILED            = "FAILED"
 STATE_WAITING_LIFT_UP   = "WAITING_LIFT_UP"
 STATE_DRIVING_TO_GOAL   = "DRIVING_TO_GOAL"
 STATE_WAITING_LIFT_DOWN = "WAITING_LIFT_DOWN"
+STATE_RETREATING_GOAL   = "RETREATING_GOAL"
 STATE_DONE              = "DONE"
+
+LIFT_STANDSTILL_STATES = (STATE_WAITING_LIFT_UP, STATE_WAITING_LIFT_DOWN)
+CARRYING_STATES = (
+    STATE_INSERTING_PALLET,
+    STATE_WAITING_LIFT_UP,
+    STATE_DRIVING_TO_GOAL,
+    STATE_WAITING_LIFT_DOWN,
+)
 
 TAG_DRIVE  = 0
 TAG_PALLET = 1
@@ -79,6 +126,36 @@ class RobotController:
         self._pose_history = deque(maxlen=30)
         self._v_boost = 0.0
         self._last_boost_t = None
+        self._retreat_start_pose = None
+        self._retreat_heading = 0.0
+        self._yield_collision = False
+        self._last_known_pose = None
+        self._smooth_v = 0.0
+        self._smooth_w_rad = 0.0
+        self._last_smooth_t = None
+        self._theta_history = deque(maxlen=30)
+        self._w_boost = 0.0
+        self._last_w_boost_t = None
+        self._live_pallet_pose = None
+        self._insert_pallet_wp = None
+        self._imu_bad_count = 0
+        self._imu_stabilizer_disabled = False
+        self._prev_cam_imu = None
+        self._vel_scale = 1.0
+        self._overspeed_streak = 0
+        self._filt_pallet_pose = None
+        self._filt_theta = None
+        self._did_pre_align = False
+        self._pre_align_start = None
+        self._yield_since = None
+        self._deadlock_backoff_until = None
+        self._replan_blocked = False
+        self._pallet_backoff_until = None
+        self._last_v_real = None
+        self._deadlock_backoff_count = 0
+        self.last_cross_track_mm = None
+        self._yield_count = 0
+        self._prev_yield_logged = False
 
         self.pallet_wp_idx = None
         for idx, wp in enumerate(self.waypoints):
@@ -102,6 +179,74 @@ class RobotController:
         self._pose_history.clear()
         self._v_boost = 0.0
         self._last_boost_t = None
+        self._smooth_v = 0.0
+        self._smooth_w_rad = 0.0
+        self._last_smooth_t = None
+        self._theta_history.clear()
+        self._w_boost = 0.0
+        self._last_w_boost_t = None
+        self._overspeed_streak = 0
+        self._filt_theta = None
+        self._last_v_real = None
+
+    def pause_for_marker_loss(self):
+        self._prev_steering_err = 0.0
+        self._pose_history.clear()
+        self._theta_history.clear()
+        self._last_boost_t = None
+        self._last_smooth_t = None
+        self._overspeed_streak = 0
+        self._filt_theta = None
+        self._last_v_real = None
+        self._v_boost = max(0.0, self._v_boost * 0.65)
+        self._smooth_v = 0.0
+        self._smooth_w_rad = 0.0
+        self._w_boost = 0.0
+        self._last_w_boost_t = None
+
+    def _apply_carrying_ramp(self, v_target, w_rad_target, now):
+        if self._last_smooth_t is None:
+            self._last_smooth_t = now
+            self._smooth_v = min(v_target, max(CARRY_GOAL_MIN_SPEED_MM_S, 30.0)) if v_target > 0.0 else v_target
+            self._smooth_w_rad = _clamp(w_rad_target, -0.35, 0.35)
+            return self._smooth_v, self._smooth_w_rad
+
+        dt = _clamp(now - self._last_smooth_t, 0.0, 0.15)
+        self._last_smooth_t = now
+        if dt <= 0.0:
+            return self._smooth_v, self._smooth_w_rad
+
+        dv = v_target - self._smooth_v
+        max_up = CARRY_MAX_ACCEL_MM_S2 * dt
+        max_down = CARRY_MAX_DECEL_MM_S2 * dt
+        self._smooth_v += _clamp(dv, -max_down, max_up)
+
+        dw = w_rad_target - self._smooth_w_rad
+        max_dw = CARRY_MAX_ANG_ACCEL_RAD_S2 * dt
+        self._smooth_w_rad += _clamp(dw, -max_dw, max_dw)
+        return self._smooth_v, self._smooth_w_rad
+
+    def _apply_drive_ramp(self, v_target, w_rad_target, now):
+        if self._last_smooth_t is None:
+            self._last_smooth_t = now
+            self._smooth_v = v_target
+            self._smooth_w_rad = w_rad_target
+            return self._smooth_v, self._smooth_w_rad
+
+        dt = _clamp(now - self._last_smooth_t, 0.0, 0.15)
+        self._last_smooth_t = now
+        if dt <= 0.0:
+            return self._smooth_v, self._smooth_w_rad
+
+        dv = v_target - self._smooth_v
+        max_up = DRIVE_MAX_ACCEL_MM_S2 * dt
+        max_down = DRIVE_MAX_DECEL_MM_S2 * dt
+        self._smooth_v += _clamp(dv, -max_down, max_up)
+
+        dw = w_rad_target - self._smooth_w_rad
+        max_dw = DRIVE_MAX_ANG_ACCEL_RAD_S2 * dt
+        self._smooth_w_rad += _clamp(dw, -max_dw, max_dw)
+        return self._smooth_v, self._smooth_w_rad
 
     def _estimate_real_speed(self, now, rx, ry):
         self._pose_history.append((now, rx, ry))
@@ -111,28 +256,61 @@ class RobotController:
                 return math.hypot(rx - x0, ry - y0) / dt
         return None
 
-    def _apply_speed_feedback(self, v_target, now, rx, ry):
-        if abs(v_target) < 15.0:
+    def _estimate_real_ang_speed(self, now, rtheta):
+        self._theta_history.append((now, rtheta))
+        for t0, th0 in reversed(self._theta_history):
+            dt = now - t0
+            if dt >= 0.25:
+                return _normalize_angle(rtheta - th0) / dt
+        return None
+
+    def _apply_speed_feedback(self, v_target, now, rx, ry, allow_scale=True):
+        if abs(v_target) < 10.0:
             self._v_boost = 0.0
             self._last_boost_t = now
+            self._overspeed_streak = 0
             return v_target
 
         dt = 0.0 if self._last_boost_t is None else _clamp(now - self._last_boost_t, 0.0, 0.15)
         self._last_boost_t = now
         v_real = self._estimate_real_speed(now, rx, ry)
+        self._last_v_real = v_real
+        target_mag = abs(v_target)
         if v_real is None:
+            if allow_scale and self._vel_scale < 1.0:
+                v_cmd = max(8.0, target_mag * self._vel_scale)
+                return math.copysign(v_cmd, v_target)
             return v_target
 
-        target_mag = abs(v_target)
+        last_cmd_mag = abs(self.last_velocity_cmd[0]) if hasattr(self, 'last_velocity_cmd') else 0.0
+        ref_cmd_mag = last_cmd_mag + max(0.0, -self._v_boost)
+        if allow_scale and ref_cmd_mag >= 15.0 and dt > 0.0 and v_real > 2.0:
+            eff_gain = _clamp(v_real / ref_cmd_mag, 0.25, 4.0)
+            if eff_gain > 2.00 and v_real > max(target_mag * 1.50, 75.0):
+                self._overspeed_streak += 1
+                if self._overspeed_streak >= 4:
+                    target_scale = _clamp(1.0 / eff_gain, 0.38, 1.0)
+                    alpha = _clamp(dt * 2.5, 0.0, 0.25)
+                    self._vel_scale = _clamp((1.0 - alpha) * self._vel_scale + alpha * target_scale, 0.38, 1.15)
+            else:
+                self._overspeed_streak = 0
+                if eff_gain < 0.85 and self._vel_scale < 1.0:
+                    target_scale = min(1.0, self._vel_scale / max(eff_gain, 0.35))
+                    alpha = _clamp(dt * 1.5, 0.0, 0.18)
+                    self._vel_scale = _clamp((1.0 - alpha) * self._vel_scale + alpha * target_scale, 0.38, 1.15)
+
+        eff_scale = self._vel_scale if allow_scale else 1.0
+        scaled_target = target_mag * eff_scale
         if v_real < 0.45 * target_mag:
             self._v_boost += 38.0 * dt
         elif v_real < 0.85 * target_mag:
             self._v_boost += 15.0 * dt
-        elif v_real > 1.05 * target_mag:
-            self._v_boost -= 120.0 * dt
+        elif v_real > 1.35 * target_mag:
+            self._v_boost -= 35.0 * dt
 
-        self._v_boost = _clamp(self._v_boost, -15.0, 65.0)
-        v_cmd = _clamp(target_mag + self._v_boost, 20.0, target_mag + 65.0)
+        self._v_boost = _clamp(self._v_boost, -6.0, 65.0)
+        min_cmd = (max(24.0, 24.0 * eff_scale) if eff_scale >= 0.90 else max(12.0, 20.0 * eff_scale)) if allow_scale else 24.0
+        v_cmd = _clamp(scaled_target + self._v_boost, min_cmd, target_mag + 65.0)
         return math.copysign(v_cmd, v_target)
 
     def reset_pids(self):
@@ -150,6 +328,19 @@ class RobotController:
 
     def _begin_backoff(self, now, reason):
         self._dock_attempts += 1
+        self._insert_pallet_wp = None
+        self._did_pre_align = False
+        self._pre_align_start = None
+        self._yield_since = None
+        self._deadlock_backoff_until = None
+        self._replan_blocked = False
+        self._pallet_backoff_until = None
+        self._last_v_real = None
+        self._deadlock_backoff_count = 0
+        self.last_cross_track_mm = None
+        self._yield_count = 0
+        self._prev_yield_logged = False
+        self._pallet_backoff_until = None
         self.reset_tracking()
         if self._dock_attempts > MAX_DOCK_RETRIES:
             print(f"[Controller] R{self.hw_id} DỪNG: gắp pallet thất bại sau {MAX_DOCK_RETRIES} lần thử ({reason}).")
@@ -169,20 +360,34 @@ class RobotController:
             if d < best_d:
                 best_d, best_i = d, i
         self._curve_progress_idx = best_i
+        self._did_pre_align = False
+        self._pre_align_start = None
+        self._yield_since = None
+        self._deadlock_backoff_until = None
+        self._replan_blocked = False
+        self._pallet_backoff_until = None
+        self._last_v_real = None
+        self._deadlock_backoff_count = 0
+        self.last_cross_track_mm = None
+        self._yield_count = 0
+        self._prev_yield_logged = False
         self.reset_tracking()
         self.state = STATE_DRIVING_TO_PALLET
+
+    def _pallet_lateral_error(self, rx, ry, pallet_wp):
+        return -(pallet_wp[0] - rx) * math.sin(pallet_wp[2]) - (pallet_wp[1] - ry) * math.cos(pallet_wp[2])
 
     def _pallet_aim_error(self, rx, ry, rtheta, pallet_wp):
         offset = getattr(constants, 'CV_PALLET_OFFSET', 95.0)
         px = pallet_wp[0] + offset * math.cos(pallet_wp[2])
         py = pallet_wp[1] - offset * math.sin(pallet_wp[2])
-        aim_theta = _interpolate_angle(pallet_wp[2], math.atan2(-(py - ry), px - rx), 0.25)
+        aim_theta = _interpolate_angle(pallet_wp[2], math.atan2(-(py - ry), px - rx), 0.40)
         align_err = _normalize_angle(aim_theta - rtheta)
         rem_forward = (pallet_wp[0] - rx) * math.cos(pallet_wp[2]) - (pallet_wp[1] - ry) * math.sin(pallet_wp[2])
         pallet_dist = math.hypot(pallet_wp[0] - rx, pallet_wp[1] - ry)
         return align_err, rem_forward, pallet_dist
 
-    def _tick_trajectory(self, robot_pose, now):
+    def _tick_trajectory(self, robot_pose, now, latency_s=0.0):
         if self._trajectory_start is None:
             self._trajectory_start = now
 
@@ -198,8 +403,16 @@ class RobotController:
             self._stage_curve = _build_stage_curve(self.waypoints, stage_start_idx, stage_end_idx)
             self._stage_curve_key = stage_key
             self._curve_progress_idx = 0
+            self._filt_pallet_pose = None
 
         rx, ry, rtheta = robot_pose
+        if self._filt_theta is None or abs(_normalize_angle(rtheta - self._filt_theta)) > 0.30:
+            self._filt_theta = rtheta
+        else:
+            self._filt_theta = _normalize_angle(
+                self._filt_theta + 0.45 * _normalize_angle(rtheta - self._filt_theta)
+            )
+        rtheta_filt = self._filt_theta
         win_end = min(len(self._stage_curve), self._curve_progress_idx + 40)
         closest_idx = self._curve_progress_idx
         best_dist = float('inf')
@@ -211,16 +424,56 @@ class RobotController:
                 closest_idx = i
         self._curve_progress_idx = closest_idx
         self.wp_idx = self._stage_curve[closest_idx][3]
+        self.last_cross_track_mm = round(best_dist, 1) if best_dist < float('inf') else None
 
         half_curve_idx = max(1, len(self._stage_curve) // 2) if len(self._stage_curve) >= 2 else 0
         if self.state == STATE_DRIVING_TO_PALLET and self.pallet_wp_idx is not None:
-            pallet_wp = self.waypoints[self.pallet_wp_idx]
+            planned_wp = self.waypoints[self.pallet_wp_idx]
+            pallet_wp = planned_wp
+            if self._live_pallet_pose is not None:
+                lx_p, ly_p, lth_p = self._live_pallet_pose
+                live_shift = math.hypot(lx_p - planned_wp[0], ly_p - planned_wp[1])
+                live_rot = abs(_normalize_angle(lth_p - planned_wp[2]))
+                rot_ok = getattr(constants, 'PALLET_OMNI_APPROACH', False) or live_rot <= 0.6
+                if live_shift <= 110.0 and rot_ok:
+                    if self._filt_pallet_pose is None:
+                        self._filt_pallet_pose = [float(lx_p), float(ly_p), float(lth_p)]
+                    else:
+                        beta = 0.25
+                        fx, fy, fth = self._filt_pallet_pose
+                        self._filt_pallet_pose = [
+                            fx + beta * (lx_p - fx),
+                            fy + beta * (ly_p - fy),
+                            _normalize_angle(fth + beta * _normalize_angle(lth_p - fth)),
+                        ]
+                    pallet_wp = [
+                        self._filt_pallet_pose[0],
+                        self._filt_pallet_pose[1],
+                        self._filt_pallet_pose[2],
+                        planned_wp[3],
+                        planned_wp[4],
+                    ]
+                elif math.hypot(planned_wp[0] - rx, planned_wp[1] - ry) < NEAR_PALLET_DIST_MM:
+                    print(
+                        f"[Controller] R{self.hw_id} pallet lệch khỏi đường gốc "
+                        f"({live_shift:.0f}mm, {math.degrees(live_rot):.0f}°) -> lập lại đường!"
+                    )
+                    self.state = STATE_FAILED
+                    return self._make_cmd(0.0, 0.0)
             pallet_dist = math.hypot(pallet_wp[0] - rx, pallet_wp[1] - ry)
-            if pallet_dist <= PALLET_PRE_DOCK_DIST_MM and self._curve_progress_idx >= half_curve_idx:
+            if pallet_dist <= PALLET_PRE_DOCK_DIST_MM:
                 heading_err = _normalize_angle(pallet_wp[2] - rtheta)
-                if abs(heading_err) <= PALLET_ENTRY_HEADING_MAX:
+                lateral_err = self._pallet_lateral_error(rx, ry, pallet_wp)
+                rem_forward = (pallet_wp[0] - rx) * math.cos(pallet_wp[2]) - (pallet_wp[1] - ry) * math.sin(pallet_wp[2])
+                aligned_for_insert = (
+                    abs(heading_err) <= PALLET_ENTRY_HEADING_MAX
+                    and abs(lateral_err) <= PALLET_ENTRY_LATERAL_MAX_MM
+                )
+                near_aligned = aligned_for_insert and (-10.0 <= rem_forward <= PALLET_PRE_DOCK_DIST_MM)
+                if aligned_for_insert and (self._curve_progress_idx >= half_curve_idx or near_aligned):
                     self.state = STATE_INSERTING_PALLET
                     self._stage_enter_time = now
+                    self._insert_pallet_wp = list(pallet_wp)
                     self.reset_tracking()
                     self._last_target = [
                         pallet_wp[0] + abs(PALLET_INSERT_DONE_MM) * math.cos(pallet_wp[2]),
@@ -229,8 +482,9 @@ class RobotController:
                         pallet_wp[3],
                         pallet_wp[4],
                     ]
-                    return self._make_cmd(44.0, 0.0)
-                return self._begin_backoff(now, f"vào pallet lệch hướng {math.degrees(heading_err):.0f}°")
+                    return self._make_cmd(INSERT_BASE_SPEED_MM_S, 0.0)
+                if self._curve_progress_idx >= half_curve_idx and (rem_forward <= 15.0 or pallet_dist <= 22.0):
+                    return self._begin_backoff(now, f"vào pallet lệch góc {math.degrees(heading_err):.0f}° / ngang {lateral_err:.0f}mm")
         else:
             goal_wp = self.waypoints[stage_end_idx]
             goal_dist = math.hypot(goal_wp[0] - rx, goal_wp[1] - ry)
@@ -242,7 +496,7 @@ class RobotController:
 
         base_lookahead = getattr(constants, 'CONTROLS_LOOKAHEAD_DIST_MM', 55.0)
         if self.state == STATE_DRIVING_TO_PALLET and self.pallet_wp_idx is not None:
-            lookahead_dist = _clamp(0.5 * pallet_dist, 34.0, base_lookahead) if pallet_dist < 140.0 else base_lookahead
+            lookahead_dist = _clamp(0.55 * pallet_dist, 46.0, base_lookahead) if pallet_dist < NEAR_PALLET_DIST_MM else base_lookahead
         else:
             lookahead_dist = base_lookahead
 
@@ -272,17 +526,26 @@ class RobotController:
         end_wp = self.waypoints[stage_end_idx]
         self._last_target = [lx, ly, ltheta, end_wp[3], end_wp[4]]
 
-        dx = lx - rx
-        dy_cart = -(ly - ry)
+        if latency_s > 0.005:
+            lead_t = _clamp(latency_s, 0.0, 0.14) * 0.65
+            v_last, w_deg_last = self.last_velocity_cmd
+            rx_s = rx + v_last * math.cos(rtheta_filt) * lead_t
+            ry_s = ry - v_last * math.sin(rtheta_filt) * lead_t
+            rtheta_s = _normalize_angle(rtheta_filt + math.radians(w_deg_last) * lead_t)
+        else:
+            rx_s, ry_s, rtheta_s = rx, ry, rtheta_filt
+
+        dx = lx - rx_s
+        dy_cart = -(ly - ry_s)
         dist_to_look = max(math.hypot(dx, dy_cart), 1.0)
-        alpha = _normalize_angle(math.atan2(dy_cart, dx) - rtheta)
-        tangent_err = _normalize_angle(ltheta - rtheta)
+        alpha = _normalize_angle(math.atan2(dy_cart, dx) - rtheta_s)
+        tangent_err = _normalize_angle(ltheta - rtheta_s)
         if self.state == STATE_DRIVING_TO_PALLET and dist_to_look < 50.0:
             w_pursuit = _clamp((dist_to_look - 25.0) / 35.0, 0.1, 0.85)
         else:
             w_pursuit = _clamp((dist_to_look - 15.0) / 30.0, 0.2, 0.85)
         steering_err = _interpolate_angle(tangent_err, alpha, w_pursuit)
-        d_steering = _normalize_angle(steering_err - self._prev_steering_err)
+        d_steering = _clamp(_normalize_angle(steering_err - self._prev_steering_err), -0.08, 0.08)
         self._prev_steering_err = steering_err
 
         near_pallet = (
@@ -304,31 +567,83 @@ class RobotController:
             if is_curve_segment else 1.0
         )
 
+        carrying = (self.state == STATE_DRIVING_TO_GOAL)
+        straight_cap = CARRY_MAX_STRAIGHT_SPEED_MM_S if carrying else constants.CONTROLS_MAX_STRAIGHT_SPEED_MM_S
         speed_ceiling = (
             constants.CONTROLS_MAX_LINEAR_SPEED_MM_S
-            if is_curve_segment else constants.CONTROLS_MAX_STRAIGHT_SPEED_MM_S
+            if is_curve_segment else straight_cap
         )
         min_moving_speed = getattr(constants, 'CONTROLS_MIN_MOVING_SPEED_MM_S', 38.0)
         speed_ceiling = min(speed_ceiling, max(min_moving_speed, v_prof_cap))
 
-        if abs(alpha) > IN_PLACE_RECOVERY_ALPHA:
+        if abs(alpha) > 0.85:
             linear_velocity = 0.0
         elif abs(alpha) > 0.55 or abs(steering_err) > 0.45:
-            linear_velocity = min_moving_speed * max(0.35, math.cos(alpha))
+            linear_velocity = max(26.0, min_moving_speed * max(0.68, math.cos(alpha)))
         else:
             linear_velocity = _clamp(speed_ceiling / slowdown, min_moving_speed, speed_ceiling)
 
         if near_pallet:
             linear_velocity = min(linear_velocity, NEAR_PALLET_MAX_SPEED_MM_S)
 
-        omega_pp = 1.55 * max(linear_velocity, min_moving_speed) * math.sin(alpha) / max(dist_to_look, 42.0)
+        if carrying and goal_dist < CARRY_GOAL_TAPER_DIST_MM:
+            taper_span = max(CARRY_GOAL_TAPER_DIST_MM - WAYPOINT_XY_THRESH_MM, 1.0)
+            frac = _clamp((goal_dist - WAYPOINT_XY_THRESH_MM) / taper_span, 0.0, 1.0)
+            taper_cap = CARRY_GOAL_MIN_SPEED_MM_S + frac * (linear_velocity - CARRY_GOAL_MIN_SPEED_MM_S)
+            linear_velocity = min(linear_velocity, taper_cap)
+
+        if near_pallet and abs(steering_err) < 0.35 and abs(alpha) < 0.45:
+            pp_gain = 0.90
+            kd_eff = 0.0
+            max_omega = 0.20 if pallet_dist < 130.0 else 0.35
+        else:
+            pp_gain = 1.55
+            kd_eff = getattr(constants, 'CONTROLS_PURE_PURSUIT_KD_THETA', 0.18)
+            max_omega = CARRY_MAX_ANGULAR_SPEED_RAD_S if carrying else constants.CONTROLS_MAX_ANGULAR_SPEED_RAD_S
+
+        omega_pp = pp_gain * max(linear_velocity, min_moving_speed) * math.sin(alpha) / max(dist_to_look, 42.0)
         kp_th = getattr(constants, 'CONTROLS_PURE_PURSUIT_KP_THETA', 0.90)
-        kd_th = getattr(constants, 'CONTROLS_PURE_PURSUIT_KD_THETA', 0.18)
-        omega_pd = kp_th * steering_err + kd_th * d_steering
-        max_omega = constants.CONTROLS_MAX_ANGULAR_SPEED_RAD_S
+        omega_pd = kp_th * steering_err + kd_eff * d_steering
         angular_velocity = _clamp(omega_pp + omega_pd, -max_omega, max_omega)
+        if (
+            self.state == STATE_DRIVING_TO_PALLET
+            and self.pallet_wp_idx is not None
+            and pallet_dist < 160.0
+            and self._curve_progress_idx >= half_curve_idx
+        ):
+            h_err = _normalize_angle(pallet_wp[2] - rtheta)
+            lat_err = self._pallet_lateral_error(rx, ry, pallet_wp)
+            if abs(h_err) <= 0.072 and abs(lat_err) <= 5.0 and abs(alpha) <= 0.08:
+                angular_velocity = 0.0
+        elif not is_curve_segment and abs(angular_velocity) < math.radians(2.5) and abs(alpha) < 0.06:
+            angular_velocity = 0.0
         if linear_velocity > 0.0:
             linear_velocity = self._apply_speed_feedback(linear_velocity, now, rx, ry)
+            stalled = (self._last_v_real is not None and self._last_v_real < 12.0)
+            if near_pallet:
+                near_cap = NEAR_PALLET_STALL_BREAKAWAY_MM_S if stalled else NEAR_PALLET_MAX_BOOST_SPEED_MM_S
+                linear_velocity = min(linear_velocity, near_cap)
+            if carrying:
+                carry_cap = (CARRY_MAX_STRAIGHT_SPEED_MM_S + 20.0) if stalled else (CARRY_MAX_STRAIGHT_SPEED_MM_S + 10.0)
+                linear_velocity = min(linear_velocity, carry_cap)
+        if carrying:
+            linear_velocity, angular_velocity = self._apply_carrying_ramp(linear_velocity, angular_velocity, now)
+        else:
+            linear_velocity, angular_velocity = self._apply_drive_ramp(linear_velocity, angular_velocity, now)
+        if abs(linear_velocity) < 32.0 and abs(angular_velocity) > 0.15:
+            dt_w = 0.0 if self._last_w_boost_t is None else _clamp(now - self._last_w_boost_t, 0.0, 0.15)
+            self._last_w_boost_t = now
+            w_real = self._estimate_real_ang_speed(now, rtheta)
+            if w_real is not None:
+                if abs(w_real) < 0.14:
+                    self._w_boost = min(0.75, self._w_boost + 0.65 * dt_w)
+                else:
+                    self._w_boost = max(0.0, self._w_boost - 2.0 * dt_w)
+            w_cap = 1.55 if abs(linear_velocity) < 1e-6 else 1.20
+            angular_velocity = math.copysign(min(w_cap, abs(angular_velocity) + self._w_boost), angular_velocity)
+        else:
+            self._w_boost = 0.0
+            self._last_w_boost_t = now
         return self._make_cmd(linear_velocity, angular_velocity)
 
     def tick(self, robot_pose, now, latency_s=0.0, live_pallet_pose=None):
@@ -337,6 +652,8 @@ class RobotController:
                 return None
 
             self.last_latency_ms = round(latency_s * 1000.0, 1)
+            self._last_known_pose = list(robot_pose)
+            self._live_pallet_pose = live_pallet_pose
 
             if self.state == STATE_IDLE:
                 self.state = STATE_DRIVING_TO_PALLET
@@ -344,7 +661,7 @@ class RobotController:
                 self.reset_tracking()
 
             if self.state == STATE_INSERTING_PALLET:
-                pallet_wp = self.waypoints[self.pallet_wp_idx]
+                pallet_wp = self._insert_pallet_wp or self.waypoints[self.pallet_wp_idx]
                 insert_depth = abs(PALLET_INSERT_DONE_MM)
                 self._last_target = [
                     pallet_wp[0] + insert_depth * math.cos(pallet_wp[2]),
@@ -355,15 +672,62 @@ class RobotController:
                 ]
                 rx, ry, rtheta = robot_pose
                 align_err, rem_forward, _ = self._pallet_aim_error(rx, ry, rtheta, pallet_wp)
+                lateral_err = self._pallet_lateral_error(rx, ry, pallet_wp)
+                pal_shift, pal_rot = 0.0, 0.0
+                if self._live_pallet_pose is not None:
+                    lx_p, ly_p, lth_p = self._live_pallet_pose
+                    pal_shift = math.hypot(lx_p - pallet_wp[0], ly_p - pallet_wp[1])
+                    pal_rot = abs(_normalize_angle(lth_p - pallet_wp[2]))
+                    if pal_rot > PALLET_INSERT_ABORT_ROT_RAD or pal_shift > PALLET_INSERT_ABORT_SHIFT_MM:
+                        if rem_forward <= 0.0:
+                            self.state = STATE_WAITING_LIFT_UP
+                            self._lift_time = now
+                            self._insert_pallet_wp = None
+                            self.reset_tracking()
+                            return self._make_cmd(0.0, 0.0, constants.PALLET_ACTION_LIFT_UP)
+                        return self._begin_backoff(now, f"pallet bị đẩy lệch ({pal_shift:.0f}mm, {math.degrees(pal_rot):.0f}°)")
+                if abs(align_err) > 0.48:
+                    if rem_forward <= 0.0:
+                        self.state = STATE_WAITING_LIFT_UP
+                        self._lift_time = now
+                        self._insert_pallet_wp = None
+                        self.reset_tracking()
+                        return self._make_cmd(0.0, 0.0, constants.PALLET_ACTION_LIFT_UP)
+                    return self._begin_backoff(now, f"lệch hướng khi đút càng {math.degrees(align_err):.0f}°")
                 reached = rem_forward <= PALLET_INSERT_DONE_MM
                 timed_out = now - self._stage_enter_time >= INSERT_MAX_TIME_S
-                if reached or timed_out:
+                if reached:
                     self.state = STATE_WAITING_LIFT_UP
                     self._lift_time = now
+                    self._insert_pallet_wp = None
                     self.reset_tracking()
                     return self._make_cmd(0.0, 0.0, constants.PALLET_ACTION_LIFT_UP)
-                v_ins = self._apply_speed_feedback(45.0, now, rx, ry)
-                omega = _clamp(0.45 * align_err, -0.30, 0.30)
+                if timed_out:
+                    pallet_stable = self._live_pallet_pose is None or (pal_rot <= 0.45 and pal_shift <= 40.0)
+                    if rem_forward <= 0.0 or (
+                        rem_forward <= PALLET_INSERT_DONE_MM + 12.0
+                        and abs(align_err) <= 0.25
+                        and abs(lateral_err) <= 15.0
+                        and pallet_stable
+                    ):
+                        self.state = STATE_WAITING_LIFT_UP
+                        self._lift_time = now
+                        self._insert_pallet_wp = None
+                        self.reset_tracking()
+                        return self._make_cmd(0.0, 0.0, constants.PALLET_ACTION_LIFT_UP)
+                    return self._begin_backoff(now, "hết giờ đút càng nhưng chưa vào đủ sâu")
+                v_ins = _clamp(
+                    self._apply_speed_feedback(INSERT_BASE_SPEED_MM_S, now, rx, ry, allow_scale=True),
+                    INSERT_MIN_SPEED_MM_S,
+                    INSERT_MAX_SPEED_MM_S,
+                )
+                if rem_forward <= INSERT_STRAIGHT_LOCK_REM_MM or (
+                    abs(align_err) <= INSERT_HEADING_DEADBAND_RAD and abs(lateral_err) <= 5.0
+                ):
+                    omega = 0.0
+                else:
+                    eff_err = align_err + _clamp(0.012 * lateral_err, -0.22, 0.22)
+                    omega = _clamp(0.35 * eff_err, -0.18, 0.18)
                 return self._make_cmd(v_ins, omega)
 
             if self.state == STATE_BACKING_OFF:
@@ -373,7 +737,7 @@ class RobotController:
                 if pallet_dist >= BACKOFF_CLEAR_DIST_MM or now - self._stage_enter_time >= BACKOFF_MAX_TIME_S:
                     self._finish_backoff(rx, ry)
                     return self._make_cmd(0.0, 0.0)
-                v_back = self._apply_speed_feedback(-BACKOFF_SPEED_MM_S, now, rx, ry)
+                v_back = self._apply_speed_feedback(-BACKOFF_SPEED_MM_S, now, rx, ry, allow_scale=False)
                 return self._make_cmd(v_back, 0.0)
 
             if self.state == STATE_WAITING_LIFT_UP:
@@ -386,10 +750,53 @@ class RobotController:
 
             if self.state == STATE_WAITING_LIFT_DOWN:
                 if now - self._lift_time >= LIFT_HOLD_TIME_S:
-                    self.state = STATE_DONE
+                    self.state = STATE_RETREATING_GOAL
+                    self._retreat_start_pose = (robot_pose[0], robot_pose[1])
+                    self._retreat_heading = robot_pose[2]
+                    self._stage_enter_time = now
+                    self.reset_tracking()
+                    target_dist = GOAL_RETREAT_DIST_MM + 10.0
+                    self._last_target = [
+                        robot_pose[0] - target_dist * math.cos(robot_pose[2]),
+                        robot_pose[1] + target_dist * math.sin(robot_pose[2]),
+                        robot_pose[2],
+                        self.waypoints[-1][3],
+                        TAG_DRIVE,
+                    ]
+                    return self._make_cmd(0.0, 0.0, constants.PALLET_ACTION_DONT_SEND)
                 return self._make_cmd(0.0, 0.0, constants.PALLET_ACTION_DONT_SEND)
 
-            return self._tick_trajectory(robot_pose, now)
+            if self.state == STATE_RETREATING_GOAL:
+                rx, ry, rtheta = robot_pose
+                sx, sy = self._retreat_start_pose
+                retreated = math.hypot(rx - sx, ry - sy)
+                target_dist = GOAL_RETREAT_DIST_MM + 10.0
+                self._last_target = [
+                    sx - target_dist * math.cos(self._retreat_heading),
+                    sy + target_dist * math.sin(self._retreat_heading),
+                    self._retreat_heading,
+                    self.waypoints[-1][3],
+                    TAG_DRIVE,
+                ]
+                bx = -math.cos(rtheta)
+                by = math.sin(rtheta)
+                w_mm = getattr(constants, 'CV_SANDBOX_WIDTH', 2000.0)
+                h_mm = getattr(constants, 'CV_SANDBOX_HEIGHT', 1500.0)
+                near_wall = (
+                    (rx <= GOAL_RETREAT_MIN_WALL_MM and bx < -0.2)
+                    or (rx >= w_mm - GOAL_RETREAT_MIN_WALL_MM and bx > 0.2)
+                    or (ry <= GOAL_RETREAT_MIN_WALL_MM and by < -0.2)
+                    or (ry >= h_mm - GOAL_RETREAT_MIN_WALL_MM and by > 0.2)
+                )
+                if retreated >= GOAL_RETREAT_DIST_MM or near_wall or now - self._stage_enter_time >= GOAL_RETREAT_MAX_TIME_S:
+                    self.state = STATE_DONE
+                    self.reset_tracking()
+                    return self._make_cmd(0.0, 0.0, constants.PALLET_ACTION_DONT_SEND)
+                heading_err = _normalize_angle(self._retreat_heading - rtheta)
+                omega_ret = _clamp(heading_err * 1.4, -0.55, 0.55)
+                return self._make_cmd(-GOAL_RETREAT_SPEED_MM_S, omega_ret, constants.PALLET_ACTION_DONT_SEND)
+
+            return self._tick_trajectory(robot_pose, now, latency_s=latency_s)
         except Exception as e:
             print(f"[RobotController][ERROR] Lỗi trong tick R{self.hw_id}: {e}\n{traceback.format_exc()}")
             raise
@@ -402,7 +809,10 @@ class ControllerMain:
         self._controllers = {}
         self._hw_id_map   = {}
         self._loaded      = False
+        self._paused      = False
+        self._manual_hw_ids = set()
         self._last_activity = None
+        self._hw_vel_scale = {}
 
     def load_paths(self, paths, robot_hw_ids, start_time=None):
         try:
@@ -428,6 +838,134 @@ class ControllerMain:
             print(f"[ControllerMain][ERROR] Lỗi load_paths: {e}\n{traceback.format_exc()}")
             raise
 
+    def assign_robot_path(self, hw_id, path, start_time=None):
+        """Dynamically assign or replace trajectory for a single idle robot without disturbing others."""
+        if not path:
+            return False
+        start_time = time.monotonic() if start_time is None else start_time
+        target_idx = None
+        for idx, existing_hw in self._hw_id_map.items():
+            if existing_hw == hw_id:
+                target_idx = idx
+                break
+        if target_idx is None:
+            target_idx = (max(self._hw_id_map.keys()) + 1) if self._hw_id_map else 0
+        has_pallet_tag = any(wp[4] == TAG_PALLET for wp in path)
+        ctrl = RobotController(hw_id, path, is_pickup_mode=has_pallet_tag)
+        ctrl._trajectory_start = start_time
+        ctrl._vel_scale = self._hw_vel_scale.get(hw_id, 1.0)
+        self._controllers[target_idx] = ctrl
+        self._hw_id_map[target_idx] = hw_id
+        self._loaded = True
+        print(f"[Controller] Dynamic assign R{hw_id} (idx={target_idx}): {len(path)} waypoints.")
+        return True
+
+    def is_robot_busy(self, hw_id):
+        for idx, existing_hw in self._hw_id_map.items():
+            if existing_hw == hw_id and idx in self._controllers:
+                return not self._controllers[idx].is_done
+        return False
+
+    def get_robot_state(self, hw_id):
+        for idx, existing_hw in self._hw_id_map.items():
+            if existing_hw == hw_id and idx in self._controllers:
+                return self._controllers[idx].state
+        return STATE_IDLE
+
+    def is_replan_blocked(self, hw_id):
+        for idx, existing_hw in self._hw_id_map.items():
+            if existing_hw == hw_id and idx in self._controllers:
+                return bool(self._controllers[idx]._replan_blocked)
+        return False
+
+    def is_robot_yielding(self, hw_id):
+        for idx, existing_hw in self._hw_id_map.items():
+            if existing_hw == hw_id and idx in self._controllers:
+                return bool(self._controllers[idx]._yield_collision)
+        return False
+
+    def clear_robot(self, hw_id):
+        for idx, existing_hw in list(self._hw_id_map.items()):
+            if existing_hw == hw_id:
+                self._controllers.pop(idx, None)
+                self._hw_id_map.pop(idx, None)
+
+    def get_active_paths_by_fid(self):
+        out = {}
+        for idx, ctrl in self._controllers.items():
+            if ctrl.is_done or not ctrl.waypoints:
+                continue
+            hw_id = self._hw_id_map[idx]
+            try:
+                fid = constants.ROBOT_FIDUCIALS[constants.ROBOT_HARDWARE_NUMBERS.index(hw_id)]
+                out[fid] = ctrl.waypoints
+            except (ValueError, IndexError):
+                pass
+        return out
+
+    def get_progress_by_fid(self):
+        out = {}
+        for idx, ctrl in self._controllers.items():
+            if ctrl.is_done or not ctrl.waypoints:
+                continue
+            hw_id = self._hw_id_map[idx]
+            try:
+                fid = constants.ROBOT_FIDUCIALS[constants.ROBOT_HARDWARE_NUMBERS.index(hw_id)]
+                out[fid] = int(ctrl.wp_idx)
+            except (ValueError, IndexError):
+                pass
+        return out
+
+    def get_remaining_paths_for_planner(self, now=None):
+        now = time.monotonic() if now is None else now
+        out = []
+        for idx, ctrl in self._controllers.items():
+            if ctrl.is_done or not ctrl.waypoints:
+                continue
+            start_i = max(0, min(int(ctrl.wp_idx), len(ctrl.waypoints) - 1))
+            elapsed = (
+                max(0.0, float(now - ctrl._trajectory_start))
+                if ctrl._trajectory_start is not None else 0.0
+            )
+            rem = [
+                [float(wp[0]), float(wp[1]), float(wp[2]), max(0.0, float(wp[3]) - elapsed), float(wp[4])]
+                for wp in ctrl.waypoints[start_i:]
+            ]
+            if rem:
+                out.append(rem)
+        return out
+
+    def set_manual_override(self, hw_id, enabled):
+        if enabled:
+            self._manual_hw_ids.add(hw_id)
+            if self.is_robot_busy(hw_id):
+                self._network.stop_robot(hw_id)
+        else:
+            self._manual_hw_ids.discard(hw_id)
+
+    def is_manual_override(self, hw_id):
+        return hw_id in self._manual_hw_ids
+
+    def pause_all(self):
+        self._paused = True
+        for idx, ctrl in self._controllers.items():
+            hw_id = self._hw_id_map[idx]
+            if not ctrl.is_done and hw_id not in self._manual_hw_ids:
+                ctrl.reset_tracking()
+                ctrl.last_wheel_velocities = (0.0, 0.0)
+                ctrl.last_velocity_cmd = (0.0, 0.0)
+                self._network.stop_robot(hw_id)
+
+    def resume_all(self):
+        self._paused = False
+        self._last_activity = time.monotonic()
+        for ctrl in self._controllers.values():
+            ctrl._last_tick_time = self._last_activity
+            ctrl.reset_tracking()
+
+    def is_paused(self):
+        return self._paused
+
     @staticmethod
     def _freeze_controller_clocks(ctrl, dt):
         if dt <= 0.0:
@@ -447,42 +985,443 @@ class ControllerMain:
         dt = 0.0 if self._last_activity is None else max(0.0, now - self._last_activity)
         self._last_activity = now
         for idx, ctrl in self._controllers.items():
-            if ctrl.is_done:
+            hw_id = self._hw_id_map[idx]
+            if ctrl.is_done or hw_id in self._manual_hw_ids:
                 continue
             self._freeze_controller_clocks(ctrl, dt)
             ctrl._last_tick_time = now
             ctrl.reset_tracking()
             ctrl.last_wheel_velocities = (0.0, 0.0)
             ctrl.last_velocity_cmd = (0.0, 0.0)
-            if not self._network.stop_robot(self._hw_id_map[idx]):
+            if not self._network.stop_robot(hw_id):
                 raise RuntimeError('Stale-frame stop rejected')
 
-    def _dispatch_command(self, hw_id, linear_mm_s, angular_deg_s, pallet_action):
+    def _dispatch_command(self, hw_id, linear_mm_s, angular_deg_s, pallet_action, use_legacy_pwm=False, stabilizer=None, vel_scale=1.0):
+        if use_legacy_pwm and hasattr(self._network, 'send_command'):
+            if linear_mm_s < -1.0:
+                diff = int(round(_clamp(math.radians(angular_deg_s) * 10.0, -5.0, 5.0)))
+                scale = _clamp(vel_scale, 0.45, 1.0)
+                soft_base = 90.0 - (90.0 - GOAL_RETREAT_LEGACY_PWM) * scale
+                l_pwm = int(_clamp(round(soft_base - diff), 70, 86))
+                r_pwm = int(_clamp(round(soft_base + diff), 70, 86))
+                return self._network.send_command(hw_id, l_pwm, r_pwm, pallet_action)
+            left_pwm, right_pwm = _velocity_to_legacy_pwms(linear_mm_s, math.radians(angular_deg_s))
+            return self._network.send_command(hw_id, left_pwm, right_pwm, pallet_action)
         if hasattr(self._network, 'send_velocity'):
+            if stabilizer is not None:
+                try:
+                    return self._network.send_velocity(hw_id, linear_mm_s, angular_deg_s, pallet_action, stabilizer=stabilizer)
+                except TypeError:
+                    pass
             return self._network.send_velocity(hw_id, linear_mm_s, angular_deg_s, pallet_action)
         left_pwm, right_pwm = _velocity_to_legacy_pwms(linear_mm_s, math.radians(angular_deg_s))
         return self._network.send_command(hw_id, left_pwm, right_pwm, pallet_action)
 
-    def run_one_tick(self, cv_system, live_pallet_poses=None):
+    @staticmethod
+    def _state_priority(state, hw_id):
+        tier = 2 if state in CARRYING_STATES else (1 if state not in (STATE_IDLE, STATE_DONE, STATE_FAILED) else 0)
+        return (tier, -int(hw_id))
+
+    def _pair_collision_thresholds(self, ctrl, my_state, other_state):
+        both_carry = (my_state in CARRYING_STATES) and (other_state in CARRYING_STATES)
+        one_carry = (my_state in CARRYING_STATES) or (other_state in CARRYING_STATES)
+        emerg_dist = (
+            COLLISION_BOTH_CARRY_EMERGENCY_MM
+            if both_carry else (
+                COLLISION_SINGLE_CARRY_EMERGENCY_MM if one_carry else COLLISION_EMERGENCY_DIST_MM
+            )
+        )
+        if both_carry:
+            stop_dist = COLLISION_BOTH_CARRY_RESUME_MM if ctrl._yield_collision else COLLISION_BOTH_CARRY_STOP_MM
+        else:
+            stop_dist = COLLISION_RESUME_DIST_MM if ctrl._yield_collision else COLLISION_STOP_DIST_MM
+        return emerg_dist, stop_dist
+
+    def _should_yield_collision(self, ctrl, hw_id, fid_id, pose, linear_mm_s, pose_by_fid, busy_by_fid):
+        if pose is None:
+            return False
+        x_i, y_i, th_i = pose
+        my_prio = self._state_priority(ctrl.state, hw_id)
+        if abs(linear_mm_s) < 2.0:
+            for fid_j, pose_j in pose_by_fid.items():
+                if fid_j == fid_id or pose_j is None:
+                    continue
+                other_hw, other_state, other_busy = busy_by_fid.get(fid_j, (999, STATE_IDLE, False))
+                if not other_busy:
+                    continue
+                emerg_dist, _ = self._pair_collision_thresholds(ctrl, ctrl.state, other_state)
+                if math.hypot(pose_j[0] - x_i, pose_j[1] - y_i) < emerg_dist and my_prio < self._state_priority(other_state, other_hw):
+                    return True
+            return False
+        ux = math.cos(th_i) if linear_mm_s > 0.0 else -math.cos(th_i)
+        uy = -math.sin(th_i) if linear_mm_s > 0.0 else math.sin(th_i)
+        tx_u = ty_u = None
+        if linear_mm_s > 0.0 and ctrl._last_target is not None:
+            tdx = ctrl._last_target[0] - x_i
+            tdy = ctrl._last_target[1] - y_i
+            td = math.hypot(tdx, tdy)
+            if td > 1e-3:
+                tx_u, ty_u = tdx / td, tdy / td
+
+        for fid_j, pose_j in pose_by_fid.items():
+            if fid_j == fid_id or pose_j is None:
+                continue
+            dx = pose_j[0] - x_i
+            dy = pose_j[1] - y_i
+            dist = math.hypot(dx, dy)
+            other_hw, other_state, other_busy = busy_by_fid.get(fid_j, (999, STATE_IDLE, False))
+            emerg_dist, pair_stop_dist = self._pair_collision_thresholds(ctrl, ctrl.state, other_state)
+            if dist >= pair_stop_dist:
+                continue
+            along = dx * ux + dy * uy
+            lateral = abs(-dx * uy + dy * ux)
+            approach = along / max(dist, 1.0)
+            if not other_busy:
+                if along > 0.0 and lateral < COLLISION_PARKED_LATERAL_MM and dist < COLLISION_PARKED_STOP_MM:
+                    if tx_u is not None and dist >= 155.0:
+                        along_t = dx * tx_u + dy * ty_u
+                        lat_t = abs(-dx * ty_u + dy * tx_u)
+                        if along_t <= 0.0 or lat_t >= COLLISION_PARKED_LATERAL_MM:
+                            continue
+                    return True
+                continue
+            if dist < emerg_dist and approach > 0.15:
+                return True
+            other_prio = self._state_priority(other_state, other_hw)
+            if dist < pair_stop_dist and approach > 0.25 and my_prio < other_prio:
+                return True
+        return False
+
+    def _can_deadlock_backoff(self, ctrl, hw_id, fid_id, pose, pose_by_fid, busy_by_fid, yield_by_fid=None, cmd_by_fid=None, require_other_stopped=False):
+        if pose is None or ctrl.state not in (STATE_DRIVING_TO_PALLET, STATE_DRIVING_TO_GOAL):
+            return False
+        x_i, y_i, th_i = pose
+        bx = -math.cos(th_i)
+        by = math.sin(th_i)
+        w_mm = getattr(constants, 'CV_SANDBOX_WIDTH', 2000.0)
+        h_mm = getattr(constants, 'CV_SANDBOX_HEIGHT', 1500.0)
+        if (
+            (x_i <= GOAL_RETREAT_MIN_WALL_MM and bx < -0.2)
+            or (x_i >= w_mm - GOAL_RETREAT_MIN_WALL_MM and bx > 0.2)
+            or (y_i <= GOAL_RETREAT_MIN_WALL_MM and by < -0.2)
+            or (y_i >= h_mm - GOAL_RETREAT_MIN_WALL_MM and by > 0.2)
+        ):
+            return False
+        my_prio = self._state_priority(ctrl.state, hw_id)
+        ux = math.cos(th_i)
+        uy = -math.sin(th_i)
+        has_higher_blocker = False
+        for fid_j, pose_j in pose_by_fid.items():
+            if fid_j == fid_id or pose_j is None:
+                continue
+            dx = pose_j[0] - x_i
+            dy = pose_j[1] - y_i
+            dist = math.hypot(dx, dy)
+            along_back = dx * bx + dy * by
+            lat_back = abs(-dx * by + dy * bx)
+            if along_back > 0.0 and lat_back < COLLISION_PARKED_LATERAL_MM and dist < 160.0:
+                return False
+            other_hw, other_state, other_busy = busy_by_fid.get(fid_j, (999, STATE_IDLE, False))
+            if other_busy and dist < COLLISION_BOTH_CARRY_RESUME_MM:
+                along_fwd = dx * ux + dy * uy
+                if along_fwd > 0.0 and my_prio < self._state_priority(other_state, other_hw):
+                    if require_other_stopped and yield_by_fid is not None:
+                        other_stopped = bool(yield_by_fid.get(fid_j, False)) or (
+                            cmd_by_fid is not None and abs(float(cmd_by_fid.get(fid_j, 0.0))) < 5.0
+                        )
+                        if not other_stopped:
+                            continue
+                    has_higher_blocker = True
+        return has_higher_blocker
+
+    def _has_parked_blocker(self, fid_id, pose, linear_mm_s, pose_by_fid, busy_by_fid, ctrl=None):
+        if pose is None or abs(linear_mm_s) < 2.0:
+            return False
+        x_i, y_i, th_i = pose
+        ux = math.cos(th_i) if linear_mm_s > 0.0 else -math.cos(th_i)
+        uy = -math.sin(th_i) if linear_mm_s > 0.0 else math.sin(th_i)
+        tx_u = ty_u = None
+        if linear_mm_s > 0.0 and ctrl is not None and ctrl._last_target is not None:
+            tdx = ctrl._last_target[0] - x_i
+            tdy = ctrl._last_target[1] - y_i
+            td = math.hypot(tdx, tdy)
+            if td > 1e-3:
+                tx_u, ty_u = tdx / td, tdy / td
+        for fid_j, pose_j in pose_by_fid.items():
+            if fid_j == fid_id or pose_j is None:
+                continue
+            _, _, other_busy = busy_by_fid.get(fid_j, (999, STATE_IDLE, False))
+            if other_busy:
+                continue
+            dx = pose_j[0] - x_i
+            dy = pose_j[1] - y_i
+            dist = math.hypot(dx, dy)
+            along = dx * ux + dy * uy
+            lateral = abs(-dx * uy + dy * ux)
+            if along > 0.0 and lateral < COLLISION_PARKED_LATERAL_MM and dist < COLLISION_PARKED_STOP_MM:
+                if tx_u is not None and dist >= 155.0:
+                    along_t = dx * tx_u + dy * ty_u
+                    lat_t = abs(-dx * ty_u + dy * tx_u)
+                    if along_t <= 0.0 or lat_t >= COLLISION_PARKED_LATERAL_MM:
+                        continue
+                return True
+        return False
+
+    def _apply_yield_or_deadlock(self, ctrl, hw_id, fid_id, pose, linear_mm_s, now, dt_tick, pose_by_fid, busy_by_fid, stabilizer_arg, other_pallet_blocked=False, yield_by_fid=None, cmd_by_fid=None):
+        if ctrl._deadlock_backoff_until is not None:
+            if now < ctrl._deadlock_backoff_until and self._can_deadlock_backoff(
+                ctrl, hw_id, fid_id, pose, pose_by_fid, busy_by_fid,
+                yield_by_fid=yield_by_fid, cmd_by_fid=cmd_by_fid, require_other_stopped=False,
+            ):
+                ctrl._yield_collision = True
+                self._freeze_controller_clocks(ctrl, dt_tick)
+                ctrl.reset_tracking()
+                ctrl.last_wheel_velocities = (0.0, 0.0)
+                ctrl.last_velocity_cmd = (-DEADLOCK_BACKOFF_SPEED_MM_S, 0.0)
+                if not self._dispatch_command(
+                    hw_id, -DEADLOCK_BACKOFF_SPEED_MM_S, 0.0, constants.PALLET_ACTION_DONT_SEND,
+                    stabilizer=stabilizer_arg, vel_scale=ctrl._vel_scale
+                ):
+                    raise RuntimeError(f"Deadlock backoff rejected for R{hw_id}")
+                return True
+            ctrl._deadlock_backoff_until = None
+
+        if self._should_yield_collision(ctrl, hw_id, fid_id, pose, linear_mm_s, pose_by_fid, busy_by_fid):
+            if not ctrl._yield_collision:
+                print(f"[Controller] R{hw_id} YIELDING (collision guard)")
+            if ctrl._yield_since is None:
+                ctrl._yield_since = now
+            ctrl._yield_collision = True
+            if (
+                now - ctrl._yield_since >= DEADLOCK_YIELD_TRIGGER_S
+                and self._can_deadlock_backoff(
+                    ctrl, hw_id, fid_id, pose, pose_by_fid, busy_by_fid,
+                    yield_by_fid=yield_by_fid, cmd_by_fid=cmd_by_fid, require_other_stopped=True,
+                )
+            ):
+                ctrl._deadlock_backoff_count += 1
+                if ctrl.state == STATE_DRIVING_TO_PALLET and ctrl._deadlock_backoff_count >= 2:
+                    print(f"[Controller] R{hw_id} bị xe đứng kẹt chặn sau khi lùi -> lập lại đường vòng qua")
+                    ctrl._replan_blocked = True
+                    ctrl._deadlock_backoff_count = 0
+                    ctrl.state = STATE_FAILED
+                    self._freeze_controller_clocks(ctrl, dt_tick)
+                    ctrl.reset_tracking()
+                    ctrl.last_wheel_velocities = (0.0, 0.0)
+                    ctrl.last_velocity_cmd = (0.0, 0.0)
+                    if not self._network.stop_robot(hw_id):
+                        raise RuntimeError(f"Stuck-blocker stop rejected for R{hw_id}")
+                    return True
+                print(f"[Controller] R{hw_id} DEADLOCK -> lùi nhường hành lang")
+                ctrl._deadlock_backoff_until = now + DEADLOCK_BACKOFF_DURATION_S
+                ctrl._yield_since = None
+                self._freeze_controller_clocks(ctrl, dt_tick)
+                ctrl.reset_tracking()
+                ctrl.last_wheel_velocities = (0.0, 0.0)
+                ctrl.last_velocity_cmd = (-DEADLOCK_BACKOFF_SPEED_MM_S, 0.0)
+                if not self._dispatch_command(
+                    hw_id, -DEADLOCK_BACKOFF_SPEED_MM_S, 0.0, constants.PALLET_ACTION_DONT_SEND,
+                    stabilizer=stabilizer_arg, vel_scale=ctrl._vel_scale
+                ):
+                    raise RuntimeError(f"Deadlock backoff rejected for R{hw_id}")
+                return True
+            if (
+                ctrl.state == STATE_DRIVING_TO_PALLET
+                and (now - ctrl._yield_since) >= 1.8
+                and self._has_parked_blocker(fid_id, pose, linear_mm_s, pose_by_fid, busy_by_fid, ctrl=ctrl)
+            ):
+                print(f"[Controller] R{hw_id} bị xe đỗ chặn -> lập lại đường vòng qua")
+                ctrl._replan_blocked = True
+                ctrl.state = STATE_FAILED
+                self._freeze_controller_clocks(ctrl, dt_tick)
+                ctrl.reset_tracking()
+                ctrl.last_wheel_velocities = (0.0, 0.0)
+                ctrl.last_velocity_cmd = (0.0, 0.0)
+                if not self._network.stop_robot(hw_id):
+                    raise RuntimeError(f"Parked-blocker stop rejected for R{hw_id}")
+                return True
+            if (
+                ctrl.state == STATE_DRIVING_TO_PALLET
+                and (now - ctrl._yield_since) >= 4.0
+                and self._can_deadlock_backoff(
+                    ctrl, hw_id, fid_id, pose, pose_by_fid, busy_by_fid,
+                    yield_by_fid=yield_by_fid, cmd_by_fid=cmd_by_fid, require_other_stopped=True,
+                )
+            ):
+                print(f"[Controller] R{hw_id} bị xe đứng kẹt chặn quá lâu -> lập lại đường vòng qua")
+                ctrl._replan_blocked = True
+                ctrl._deadlock_backoff_count = 0
+                ctrl.state = STATE_FAILED
+                self._freeze_controller_clocks(ctrl, dt_tick)
+                ctrl.reset_tracking()
+                ctrl.last_wheel_velocities = (0.0, 0.0)
+                ctrl.last_velocity_cmd = (0.0, 0.0)
+                if not self._network.stop_robot(hw_id):
+                    raise RuntimeError(f"Stuck-blocker stop rejected for R{hw_id}")
+                return True
+            self._freeze_controller_clocks(ctrl, dt_tick)
+            ctrl.reset_tracking()
+            ctrl.last_wheel_velocities = (0.0, 0.0)
+            ctrl.last_velocity_cmd = (0.0, 0.0)
+            if not self._network.stop_robot(hw_id):
+                raise RuntimeError(f"Collision-yield stop rejected for R{hw_id}")
+            return True
+
+        if not other_pallet_blocked:
+            ctrl._yield_since = None
+            ctrl._deadlock_backoff_count = 0
+            if ctrl._yield_collision:
+                print(f"[Controller] R{hw_id} RESUMED (path clear)")
+                ctrl._yield_collision = False
+        return False
+
+    def _can_pallet_backoff(self, fid_id, pose, pose_by_fid):
+        if pose is None:
+            return False
+        x_i, y_i, th_i = pose
+        bx = -math.cos(th_i)
+        by = math.sin(th_i)
+        w_mm = getattr(constants, 'CV_SANDBOX_WIDTH', 2000.0)
+        h_mm = getattr(constants, 'CV_SANDBOX_HEIGHT', 1500.0)
+        if (
+            (x_i <= GOAL_RETREAT_MIN_WALL_MM and bx < -0.2)
+            or (x_i >= w_mm - GOAL_RETREAT_MIN_WALL_MM and bx > 0.2)
+            or (y_i <= GOAL_RETREAT_MIN_WALL_MM and by < -0.2)
+            or (y_i >= h_mm - GOAL_RETREAT_MIN_WALL_MM and by > 0.2)
+        ):
+            return False
+        for fid_j, pose_j in pose_by_fid.items():
+            if fid_j == fid_id or pose_j is None:
+                continue
+            dx = pose_j[0] - x_i
+            dy = pose_j[1] - y_i
+            dist = math.hypot(dx, dy)
+            along_back = dx * bx + dy * by
+            lat_back = abs(-dx * by + dy * bx)
+            if along_back > 0.0 and lat_back < COLLISION_PARKED_LATERAL_MM and dist < 160.0:
+                return False
+        return True
+
+    def _is_blocked_by_other_pallet(self, ctrl, pose, linear_mm_s, other_pallets):
+        if (
+            pose is None
+            or linear_mm_s <= 2.0
+            or not other_pallets
+            or ctrl.state not in (STATE_DRIVING_TO_PALLET, STATE_DRIVING_TO_GOAL)
+        ):
+            return False
+        x_i, y_i, th_i = pose
+        ux = math.cos(th_i)
+        uy = -math.sin(th_i)
+        tx_u = ty_u = None
+        if ctrl._last_target is not None:
+            tdx = ctrl._last_target[0] - x_i
+            tdy = ctrl._last_target[1] - y_i
+            td = math.hypot(tdx, tdy)
+            if td > 1e-3:
+                tx_u, ty_u = tdx / td, tdy / td
+        for op in other_pallets:
+            dx = op[0] - x_i
+            dy = op[1] - y_i
+            dist = math.hypot(dx, dy)
+            if dist >= 155.0:
+                continue
+            along = dx * ux + dy * uy
+            lateral = abs(-dx * uy + dy * ux)
+            if along > 0.0 and lateral < 85.0:
+                if tx_u is not None:
+                    along_t = dx * tx_u + dy * ty_u
+                    lat_t = abs(-dx * ty_u + dy * tx_u)
+                    if along_t <= 0.0 or lat_t >= 85.0:
+                        continue
+                return True
+        return False
+
+    def _predict_collision_speed_scale(self, ctrl, hw_id, fid_id, pose, linear_mm_s, pose_by_fid, busy_by_fid, cmd_by_fid):
+        if pose is None or linear_mm_s <= 5.0 or ctrl.state not in (STATE_DRIVING_TO_PALLET, STATE_DRIVING_TO_GOAL):
+            return 1.0
+        x_i, y_i, th_i = pose
+        ux_i, uy_i = math.cos(th_i), -math.sin(th_i)
+        my_prio = self._state_priority(ctrl.state, hw_id)
+        v_i = max(float(linear_mm_s), 35.0)
+        for fid_j, pose_j in pose_by_fid.items():
+            if fid_j == fid_id or pose_j is None:
+                continue
+            other_hw, other_state, other_busy = busy_by_fid.get(fid_j, (999, STATE_IDLE, False))
+            if not other_busy:
+                continue
+            if my_prio >= self._state_priority(other_state, other_hw):
+                continue
+            dist_now = math.hypot(pose_j[0] - x_i, pose_j[1] - y_i)
+            _, pair_stop_dist = self._pair_collision_thresholds(ctrl, ctrl.state, other_state)
+            if dist_now < pair_stop_dist or dist_now >= 460.0:
+                continue
+            x_j, y_j, th_j = pose_j
+            ux_j, uy_j = math.cos(th_j), -math.sin(th_j)
+            v_j = max(float(cmd_by_fid.get(fid_j, 0.0)), 35.0)
+            for dt_pred in (0.6, 1.2, 1.8, 2.4):
+                px_i = x_i + ux_i * v_i * dt_pred
+                py_i = y_i + uy_i * v_i * dt_pred
+                px_j = x_j + ux_j * v_j * dt_pred
+                py_j = y_j + uy_j * v_j * dt_pred
+                if math.hypot(px_j - px_i, py_j - py_i) < 250.0:
+                    return 0.50
+        return 1.0
+
+    def run_one_tick(self, cv_system, live_pallet_poses=None, other_pallet_poses=None):
         try:
             if not self._loaded:
                 return
 
-            self._last_activity = time.monotonic()
+            now = time.monotonic()
+            prev_activity = self._last_activity
+            self._last_activity = now
             self._network.check_health()
+
+            if self._paused:
+                dt_pause = 0.0 if prev_activity is None else max(0.0, now - prev_activity)
+                for idx, ctrl in self._controllers.items():
+                    hw_id = self._hw_id_map[idx]
+                    if ctrl.is_done or hw_id in self._manual_hw_ids:
+                        continue
+                    self._freeze_controller_clocks(ctrl, dt_pause)
+                    ctrl._last_tick_time = now
+                    ctrl.reset_tracking()
+                    ctrl.last_wheel_velocities = (0.0, 0.0)
+                    ctrl.last_velocity_cmd = (0.0, 0.0)
+                    if not self._network.stop_robot(hw_id):
+                        raise RuntimeError(f"Pause stop rejected for R{hw_id}")
+                return
+
             fid_ids = [constants.ROBOT_FIDUCIALS[constants.ROBOT_HARDWARE_NUMBERS.index(hw)] for hw in self._hw_id_map.values()]
             cv_system.assert_fresh(fid_ids)
-            now = time.monotonic()
             captured_at = cv_system.last_captured_at() if hasattr(cv_system, 'last_captured_at') else None
             vision_lat = max(0.0, now - captured_at) if captured_at is not None else getattr(constants, 'CONTROLS_DEFAULT_LATENCY_S', 0.04)
             robot_poses_mm, robot_fid_ids = cv_system.cv_GetRobotPositionsMM()
+
+            pose_by_fid = {fid: p for fid, p in zip(robot_fid_ids, robot_poses_mm)}
+            busy_by_fid = {}
+            cmd_by_fid = {}
+            yield_by_fid = {}
+            for idx, ctrl in self._controllers.items():
+                hw_id = self._hw_id_map[idx]
+                try:
+                    fid_id = constants.ROBOT_FIDUCIALS[constants.ROBOT_HARDWARE_NUMBERS.index(hw_id)]
+                    busy_by_fid[fid_id] = (hw_id, ctrl.state, (not ctrl.is_done) and (hw_id not in self._manual_hw_ids))
+                    cmd_by_fid[fid_id] = ctrl.last_velocity_cmd[0]
+                    yield_by_fid[fid_id] = bool(ctrl._yield_collision)
+                except (ValueError, IndexError):
+                    pass
 
             max_missed = getattr(constants, 'CV_MARKER_MAX_MISSED_FRAMES', 2)
             max_marker_age = getattr(constants, 'CV_MARKER_STALE_PAUSE_S', 0.18)
 
             for idx, ctrl in self._controllers.items():
                 hw_id = self._hw_id_map[idx]
+                if hw_id in self._manual_hw_ids:
+                    continue
                 if ctrl.is_done:
+                    ctrl._yield_collision = False
                     if not self._network.stop_robot(hw_id):
                         raise RuntimeError('Completed robot heartbeat rejected')
                     continue
@@ -498,39 +1437,181 @@ class ControllerMain:
                     cv_system.is_marker_fresh(fid_id, max_missed_frames=max_missed, max_age_s=max_marker_age, now=now)
                     if hasattr(cv_system, 'is_marker_fresh') else True
                 )
+                missed_frames = (
+                    cv_system.marker_missed_frames(fid_id)
+                    if hasattr(cv_system, 'marker_missed_frames') else 0
+                )
+                pose = _find_pose_by_fid(robot_poses_mm, robot_fid_ids, fid_id)
+
                 if not marker_fresh:
-                    dt = 0.0 if ctrl._last_tick_time is None else max(0.0, now - ctrl._last_tick_time)
-                    ctrl._last_tick_time = now
-                    self._freeze_controller_clocks(ctrl, dt)
-                    ctrl.reset_tracking()
-                    ctrl.last_wheel_velocities = (0.0, 0.0)
-                    ctrl.last_velocity_cmd = (0.0, 0.0)
-                    if not self._network.stop_robot(hw_id):
-                        raise RuntimeError(f"Marker-loss stop rejected for R{hw_id}")
-                    if not ctrl._paused_marker:
-                        print(f"[Controller] R{hw_id} PAUSED (marker {fid_id} lost)")
-                        ctrl._paused_marker = True
-                    continue
+                    if ctrl.state in LIFT_STANDSTILL_STATES and (pose is not None or ctrl._last_known_pose is not None):
+                        # Standstill lift/lower: pallet may briefly occlude marker — do NOT freeze _lift_time!
+                        pose = pose if pose is not None else ctrl._last_known_pose
+                    else:
+                        dt = 0.0 if ctrl._last_tick_time is None else max(0.0, now - ctrl._last_tick_time)
+                        ctrl._last_tick_time = now
+                        self._freeze_controller_clocks(ctrl, dt)
+                        ctrl.pause_for_marker_loss()
+                        ctrl.last_wheel_velocities = (0.0, 0.0)
+                        ctrl.last_velocity_cmd = (0.0, 0.0)
+                        if not self._network.stop_robot(hw_id):
+                            raise RuntimeError(f"Marker-loss stop rejected for R{hw_id}")
+                        if not ctrl._paused_marker:
+                            print(f"[Controller] R{hw_id} PAUSED (marker {fid_id} lost)")
+                            ctrl._paused_marker = True
+                        continue
 
                 if ctrl._paused_marker:
                     print(f"[Controller] R{hw_id} RESUMED (marker {fid_id} re-acquired)")
                     ctrl._paused_marker = False
+                dt_tick = 0.0 if ctrl._last_tick_time is None else max(0.0, now - ctrl._last_tick_time)
                 ctrl._last_tick_time = now
 
-                pose = _find_pose_by_fid(robot_poses_mm, robot_fid_ids, fid_id)
                 if pose is None:
                     raise RuntimeError(f"Missing robot pose: {hw_id}")
+
+                if hasattr(self._network, 'get_imu'):
+                    _, imu_gz = self._network.get_imu(hw_id)
+                    cam_gz_deg_s = None
+                    if ctrl._prev_cam_imu is None:
+                        ctrl._prev_cam_imu = (now, pose[2])
+                    else:
+                        dt_cam = now - ctrl._prev_cam_imu[0]
+                        if dt_cam >= 0.15:
+                            cam_gz_deg_s = math.degrees(_normalize_angle(pose[2] - ctrl._prev_cam_imu[1])) / dt_cam
+                            ctrl._prev_cam_imu = (now, pose[2])
+                    if imu_gz is not None and cam_gz_deg_s is not None:
+                        if abs(cam_gz_deg_s) < 6.0 and abs(imu_gz - cam_gz_deg_s) > 18.0:
+                            ctrl._imu_bad_count += 1
+                            if ctrl._imu_bad_count >= 5 and not ctrl._imu_stabilizer_disabled:
+                                ctrl._imu_stabilizer_disabled = True
+                                print(
+                                    f"[Controller][WARN] R{hw_id} IMU gyro lệch nghiêm trọng "
+                                    f"(imu_gz={imu_gz:.1f}deg/s vs cam={cam_gz_deg_s:.1f}deg/s) -> tắt stabilizer=0!"
+                                )
+                        elif abs(imu_gz - cam_gz_deg_s) < 8.0:
+                            ctrl._imu_bad_count = max(0, ctrl._imu_bad_count - 1)
+
+                stabilizer_arg = False if ctrl._imu_stabilizer_disabled else None
+
+                if missed_frames >= 1 and ctrl.state in (STATE_DRIVING_TO_PALLET, STATE_DRIVING_TO_GOAL):
+                    prev_v, prev_w = ctrl.last_velocity_cmd
+                    if prev_v > 1.0:
+                        v_coast = max(MARKER_COAST_MIN_SPEED_MM_S, prev_v * 0.88)
+                        w_coast = prev_w * 0.70
+                        ctrl._last_boost_t = now
+                        ctrl._last_smooth_t = now
+                        ctrl._smooth_v = v_coast
+                        ctrl._smooth_w_rad = math.radians(w_coast)
+                        if self._apply_yield_or_deadlock(
+                            ctrl, hw_id, fid_id, pose, v_coast, now, dt_tick, pose_by_fid, busy_by_fid, stabilizer_arg,
+                            yield_by_fid=yield_by_fid, cmd_by_fid=cmd_by_fid,
+                        ):
+                            continue
+                        ctrl.last_velocity_cmd = (float(v_coast), float(w_coast))
+                        if not self._dispatch_command(
+                            hw_id, v_coast, w_coast, constants.PALLET_ACTION_DONT_SEND, stabilizer=stabilizer_arg, vel_scale=ctrl._vel_scale
+                        ):
+                            raise RuntimeError(f"Coast command rejected for R{hw_id}")
+                        continue
 
                 net_rtt = self._network.get_rtt(hw_id) if hasattr(self._network, 'get_rtt') else 0.04
                 total_latency_s = vision_lat + 0.5 * net_rtt
                 live_pallet = live_pallet_poses.get(hw_id) if live_pallet_poses else None
 
                 result = ctrl.tick(pose, now, latency_s=total_latency_s, live_pallet_pose=live_pallet)
+                self._hw_vel_scale[hw_id] = ctrl._vel_scale
                 if result is None:
                     continue
 
                 linear_mm_s, angular_deg_s, pallet_action = result
-                if not self._dispatch_command(hw_id, linear_mm_s, angular_deg_s, pallet_action):
+                if ctrl._pallet_backoff_until is not None:
+                    if now < ctrl._pallet_backoff_until and self._can_pallet_backoff(fid_id, pose, pose_by_fid):
+                        ctrl._yield_collision = True
+                        self._freeze_controller_clocks(ctrl, dt_tick)
+                        ctrl.reset_tracking()
+                        ctrl.last_wheel_velocities = (0.0, 0.0)
+                        ctrl.last_velocity_cmd = (-DEADLOCK_BACKOFF_SPEED_MM_S, 0.0)
+                        if not self._dispatch_command(
+                            hw_id, -DEADLOCK_BACKOFF_SPEED_MM_S, 0.0, constants.PALLET_ACTION_DONT_SEND,
+                            stabilizer=stabilizer_arg, vel_scale=ctrl._vel_scale
+                        ):
+                            raise RuntimeError(f"Pallet-block backoff rejected for R{hw_id}")
+                        continue
+                    ctrl._pallet_backoff_until = None
+                    print(f"[Controller] R{hw_id} lùi thoát vùng chặn pallet -> lập lại đường vòng qua")
+                    ctrl._replan_blocked = True
+                    ctrl.state = STATE_FAILED
+                    self._freeze_controller_clocks(ctrl, dt_tick)
+                    ctrl.reset_tracking()
+                    ctrl.last_wheel_velocities = (0.0, 0.0)
+                    ctrl.last_velocity_cmd = (0.0, 0.0)
+                    if not self._network.stop_robot(hw_id):
+                        raise RuntimeError(f"Other-pallet stop rejected for R{hw_id}")
+                    continue
+
+                other_pallets = other_pallet_poses.get(hw_id) if other_pallet_poses else None
+                other_pallet_blocked = (
+                    pallet_action == constants.PALLET_ACTION_DONT_SEND
+                    and self._is_blocked_by_other_pallet(ctrl, pose, linear_mm_s, other_pallets)
+                )
+                if pallet_action == constants.PALLET_ACTION_DONT_SEND and self._apply_yield_or_deadlock(
+                    ctrl, hw_id, fid_id, pose, linear_mm_s, now, dt_tick, pose_by_fid, busy_by_fid, stabilizer_arg,
+                    other_pallet_blocked=other_pallet_blocked,
+                    yield_by_fid=yield_by_fid, cmd_by_fid=cmd_by_fid,
+                ):
+                    continue
+                if other_pallet_blocked:
+                    if not ctrl._yield_collision:
+                        print(f"[Controller] R{hw_id} DỪNG (tránh pallet khác chắn trước mặt)")
+                    if ctrl._yield_since is None:
+                        ctrl._yield_since = now
+                    ctrl._yield_collision = True
+                    self._freeze_controller_clocks(ctrl, dt_tick)
+                    ctrl.reset_tracking()
+                    ctrl.last_wheel_velocities = (0.0, 0.0)
+                    ctrl.last_velocity_cmd = (0.0, 0.0)
+                    if ctrl.state == STATE_DRIVING_TO_PALLET and (now - ctrl._yield_since) >= 1.8:
+                        if self._can_pallet_backoff(fid_id, pose, pose_by_fid):
+                            print(f"[Controller] R{hw_id} bị pallet khác chặn -> lùi 0.9s trước khi lập lại đường")
+                            ctrl._pallet_backoff_until = now + 0.9
+                            ctrl._yield_since = None
+                            ctrl.last_velocity_cmd = (-DEADLOCK_BACKOFF_SPEED_MM_S, 0.0)
+                            if not self._dispatch_command(
+                                hw_id, -DEADLOCK_BACKOFF_SPEED_MM_S, 0.0, constants.PALLET_ACTION_DONT_SEND,
+                                stabilizer=stabilizer_arg, vel_scale=ctrl._vel_scale
+                            ):
+                                raise RuntimeError(f"Pallet-block backoff rejected for R{hw_id}")
+                            continue
+                        print(f"[Controller] R{hw_id} bị pallet khác chặn -> lập lại đường vòng qua")
+                        ctrl._replan_blocked = True
+                        ctrl.state = STATE_FAILED
+                    if not self._network.stop_robot(hw_id):
+                        raise RuntimeError(f"Other-pallet stop rejected for R{hw_id}")
+                    continue
+
+                if pallet_action == constants.PALLET_ACTION_DONT_SEND and linear_mm_s > 28.0:
+                    pred_scale = self._predict_collision_speed_scale(
+                        ctrl, hw_id, fid_id, pose, linear_mm_s, pose_by_fid, busy_by_fid, cmd_by_fid
+                    )
+                    if pred_scale < 1.0:
+                        linear_mm_s = max(26.0, linear_mm_s * pred_scale)
+                        ctrl.last_velocity_cmd = (float(linear_mm_s), float(angular_deg_s))
+
+                use_legacy_retreat = (
+                    ctrl.state == STATE_RETREATING_GOAL
+                    and linear_mm_s < -1.0
+                    and pallet_action == constants.PALLET_ACTION_DONT_SEND
+                )
+                if not self._dispatch_command(
+                    hw_id,
+                    linear_mm_s,
+                    angular_deg_s,
+                    pallet_action,
+                    use_legacy_pwm=use_legacy_retreat,
+                    stabilizer=stabilizer_arg,
+                    vel_scale=ctrl._vel_scale,
+                ):
                     raise RuntimeError(f"Command rejected for R{hw_id}")
 
                 if constants.CONTROLS_DEBUG:
@@ -572,6 +1653,9 @@ class ControllerMain:
         status = {}
         try:
             for idx, ctrl in self._controllers.items():
+                if ctrl._yield_collision and not ctrl._prev_yield_logged:
+                    ctrl._yield_count += 1
+                ctrl._prev_yield_logged = bool(ctrl._yield_collision)
                 status[idx] = {
                     "hw_id":    self._hw_id_map[idx],
                     "state":    ctrl.state,
@@ -579,7 +1663,12 @@ class ControllerMain:
                     "total_wp": len(ctrl.waypoints),
                     "done":     ctrl.is_done,
                     "latency_ms": ctrl.last_latency_ms,
+                    "cross_track_mm": ctrl.last_cross_track_mm,
+                    "dock_attempts": ctrl._dock_attempts,
+                    "deadlock_backoffs": ctrl._deadlock_backoff_count,
+                    "yield_count": ctrl._yield_count,
                     "paused_marker": ctrl._paused_marker,
+                    "yield_collision": ctrl._yield_collision,
                     "cmd_vw":   ctrl.last_velocity_cmd,
                 }
         except Exception as e:

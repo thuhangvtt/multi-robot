@@ -24,6 +24,8 @@ public:
 
     void set_pallet_and_goal_poses(std::vector<std::vector<double>> pallet_and_goal_poses);
 
+    void set_reserved_paths(std::vector<std::vector<std::vector<double>>> reserved_paths);
+
     int plan();
     std::vector<int> get_task_assignments() { return task_assigner->get_task_assignments(); }
 
@@ -34,7 +36,8 @@ public:
         std::vector<std::vector<double>> robot_poses,
         std::vector<std::vector<double>> pallet_poses,
         std::vector<std::vector<double>> goal_poses,
-        std::vector<std::vector<double>> obstacle_poses = {});
+        std::vector<std::vector<double>> obstacle_poses = {},
+        std::vector<std::vector<std::vector<double>>> reserved_paths = {});
 
     void print_paths();
 
@@ -43,6 +46,7 @@ private:
     std::vector<std::vector<int>>                 map;
     std::vector<std::vector<double>>              robot_poses;
     std::vector<std::vector<double>>              pallet_and_goal_poses;
+    std::vector<std::vector<std::vector<double>>> reserved_paths;
     std::vector<std::vector<std::vector<double>>> paths;
 
     std::vector<MotionPlanner4D *> motion_planners;

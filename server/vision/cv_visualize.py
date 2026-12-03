@@ -35,10 +35,15 @@ class CVVisualizer:
         self._planned_fid_ids = []
         self._cached_paths = []
         self._wheel_speeds = {}
+        self._wp_progress = {}
 
     def set_wheel_speeds(self, speeds):
         if isinstance(speeds, dict):
             self._wheel_speeds = speeds
+
+    def set_wp_progress(self, progress_by_fid):
+        if isinstance(progress_by_fid, dict):
+            self._wp_progress = dict(progress_by_fid)
 
     def set_paths(self, paths, fid_ids):
         self._planned_paths = paths if paths else []
@@ -57,18 +62,21 @@ class CVVisualizer:
             fid = self._planned_fid_ids[i] if i < len(self._planned_fid_ids) else i
             if trajectory_reference is not None:
                 samples = []
+                seg_indices = []
                 for segment in range(len(path) - 1):
                     for u in np.linspace(0.0, 1.0, 12, endpoint=False):
                         t = path[segment][3] + u * (path[segment + 1][3] - path[segment][3])
                         ref = trajectory_reference(path, t, segment, segment + 1)[1]
                         samples.append((float(ref[0]), float(ref[1])))
+                        seg_indices.append(segment)
                 samples.append((float(path[-1][0]), float(path[-1][1])))
+                seg_indices.append(len(path) - 1)
             else:
                 samples = [(float(wp[0]), float(wp[1])) for wp in path]
-            self._cached_paths.append((fid, color, samples, path))
+                seg_indices = list(range(len(path)))
+            self._cached_paths.append((fid, color, samples, seg_indices, path))
 
-    def visualize(self, cv_obj, window_name="PARROT Visualizer"):
-
+    def render(self, cv_obj):
         try:
             scale = constants.CV_VIZ_SCALE
             frame = None
@@ -77,7 +85,7 @@ class CVVisualizer:
             if frame is None:
                 sandbox_image = cv_obj.cv_getLatestSandboxImage()
                 if sandbox_image is None:
-                    return
+                    return None
                 frame = sandbox_image.copy()
                 if scale != 1.0:
                     dsize = (int(frame.shape[1] * scale), int(frame.shape[0] * scale))
@@ -88,11 +96,22 @@ class CVVisualizer:
             self._draw_pallets(frame, cv_obj, scale)
             self._draw_goals(frame, cv_obj, scale)
             self._draw_robots(frame, cv_obj, scale)
+            return frame
+        except Exception as e:
+            print(f"[CVVisualizer] LỖI: render: {e}")
+            print(traceback.format_exc())
+            return None
 
-            cv.imshow(window_name, frame)
+    def visualize(self, cv_obj, window_name="PARROT Visualizer"):
+        try:
+            frame = self.render(cv_obj)
+            if frame is not None:
+                cv.imshow(window_name, frame)
+            return frame
         except Exception as e:
             print(f"[CVVisualizer] LỖI: visualize: {e}")
             print(traceback.format_exc())
+            return None
 
     def reset_trails(self):
 
@@ -103,23 +122,20 @@ class CVVisualizer:
             buffer_x = constants.CV_SANDBOX_WIDTH * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
             buffer_y = constants.CV_SANDBOX_HEIGHT * constants.CV_SANDBOX_IMAGE_BUFFER_PERCENT / 2
 
-            for fid, color, samples, path in self._cached_paths:
+            for fid, color, samples, _seg_indices, path in self._cached_paths:
                 pts = [
                     [int((sx + buffer_x) * scale), int((sy + buffer_y) * scale)]
                     for sx, sy in samples
                 ]
-                pts_np = np.array(pts, dtype=np.int32).reshape((-1, 1, 2))
-                cv.polylines(frame, [pts_np], isClosed=False, color=color, thickness=2, lineType=cv.LINE_AA)
+                if len(pts) >= 2:
+                    pts_np = np.array(pts, dtype=np.int32).reshape((-1, 1, 2))
+                    cv.polylines(frame, [pts_np], isClosed=False, color=color, thickness=1, lineType=cv.LINE_AA)
 
                 for wp in path:
-                    wx = int((wp[0] + buffer_x) * scale)
-                    wy = int((wp[1] + buffer_y) * scale)
-                    w_th = wp[2]
-                    arr_l = 18 * scale
-                    w_end_x = int(wx + arr_l * np.cos(w_th))
-                    w_end_y = int(wy - arr_l * np.sin(w_th))
-                    cv.arrowedLine(frame, (wx, wy), (w_end_x, w_end_y), color, 1, tipLength=0.35)
-                    cv.circle(frame, (wx, wy), 2, color, -1)
+                    if wp[4] == 1:
+                        wx = int((wp[0] + buffer_x) * scale)
+                        wy = int((wp[1] + buffer_y) * scale)
+                        cv.circle(frame, (wx, wy), 4, color, 1)
 
                 if pts:
                     cv.putText(frame, f"P-R{fid}", (pts[0][0] + 5, pts[0][1] - 8),
@@ -152,7 +168,7 @@ class CVVisualizer:
                 cy_s = int(pose[1] * scale)
                 cv.circle(frame, (cx_s, cy_s), 3, (0, 0, 255), -1)
 
-                if len(pose) > 2 and pose[2] is not None:
+                if len(pose) > 2 and pose[2] is not None and not getattr(constants, 'PALLET_OMNI_APPROACH', False):
                     p_th = (pose[2] + getattr(constants, 'CV_PALLET_APPROACH_ANGLE_OFFSET', 0.0)) % (2 * np.pi)
                     offset = getattr(constants, 'CV_PALLET_OFFSET', 0)
                     if offset > 0:
@@ -184,6 +200,14 @@ class CVVisualizer:
                 cx_s = int(pose[0] * scale)
                 cy_s = int(pose[1] * scale)
                 cv.circle(frame, (cx_s, cy_s), 3, (0, 0, 255), -1)
+                if len(pose) > 2 and pose[2] is not None:
+                    g_th = (pose[2] + getattr(constants, 'CV_GOAL_APPROACH_ANGLE_OFFSET', 0.0)) % (2 * np.pi)
+                    offset = getattr(constants, 'CV_GOAL_OFFSET', 0)
+                    if offset > 0:
+                        dock_x = int((pose[0] - offset * np.cos(g_th)) * scale)
+                        dock_y = int((pose[1] + offset * np.sin(g_th)) * scale)
+                        cv.arrowedLine(frame, (dock_x, dock_y), (cx_s, cy_s),
+                                       (0, 200, 0), 2, tipLength=0.3)
                 cv.putText(frame, f"G{i}", (cx_s + 10, cy_s - 5),
                            cv.FONT_HERSHEY_SIMPLEX, 0.4, (0, 200, 0), 1, cv.LINE_AA)
         except Exception as e:
@@ -227,8 +251,21 @@ class CVVisualizer:
                     cv.arrowedLine(frame, (cx_s, cy_s), (white_end_x, white_end_y),
                                    (255, 255, 255), 1, tipLength=0.35)
 
-                cv.putText(frame, f"R{fid}", (cx_s + 10, cy_s - 10),
-                           cv.FONT_HERSHEY_SIMPLEX, 0.45, (255, 140, 0), 1, cv.LINE_AA)
+                is_fresh = (
+                    cv_obj.is_marker_fresh(
+                        fid,
+                        max_missed_frames=getattr(constants, 'CV_MARKER_MAX_MISSED_FRAMES', 6),
+                        max_age_s=getattr(constants, 'CV_MARKER_STALE_PAUSE_S', 0.25),
+                    )
+                    if hasattr(cv_obj, 'is_marker_fresh') else True
+                )
+                if is_fresh:
+                    cv.putText(frame, f"R{fid}", (cx_s + 10, cy_s - 10),
+                               cv.FONT_HERSHEY_SIMPLEX, 0.45, (255, 140, 0), 1, cv.LINE_AA)
+                else:
+                    cv.circle(frame, (cx_s, cy_s), 10, (0, 0, 255), 2)
+                    cv.putText(frame, f"R{fid} [LOST]", (cx_s + 10, cy_s - 10),
+                               cv.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 255), 2, cv.LINE_AA)
 
                 self._update_trail(fid, cx, cy)
 
@@ -270,7 +307,7 @@ class CVVisualizer:
             print(traceback.format_exc())
             return (0, 255, 0)
 
-    def _draw_dashed_trail(self, img, fiducial_id, scale, color, thickness=2):
+    def _draw_dashed_trail(self, img, fiducial_id, scale, color, thickness=1):
 
         try:
             trail = self.robot_trails.get(fiducial_id)
